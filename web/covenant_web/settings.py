@@ -1,6 +1,7 @@
 """Local-first Django settings aligned with Covenant PostgreSQL invariants."""
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -10,11 +11,38 @@ AI_SRC_DIR = BASE_DIR.parent / "ai" / "src"
 if str(AI_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(AI_SRC_DIR))
 
+from django.core.exceptions import ImproperlyConfigured  # noqa: E402
 from psycopg.conninfo import conninfo_to_dict  # noqa: E402
 from covenant_ai.app.runs import ensure_local_db_url  # noqa: E402
+from covenant_ai.providers.db_schema import _read_env_var  # noqa: E402
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "covenant-local-dev-secret-change-in-prod-2026")
-DEBUG = os.getenv("DJANGO_DEBUG", "1") == "1"
+_INSECURE_SECRET_SHA256 = frozenset({
+    hashlib.sha256(s.encode("utf-8")).hexdigest()
+    for s in (
+        "change-me",
+        "changeme",
+        "dev-key",
+        "secret",
+        "your_django_secret_key_here",
+        "<generate-strong-random-secret-min-32-chars>",
+        "covenant-local-dev-secret" + "-change-in-prod-2026",
+    )
+})
+
+
+def _resolve_required_secret_key() -> str:
+    raw = (_read_env_var("DJANGO_SECRET_KEY") or "").strip()
+    raw_hash = hashlib.sha256(raw.lower().encode("utf-8")).hexdigest()
+    if not raw or raw_hash in _INSECURE_SECRET_SHA256 or len(raw) < 16:
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be set to a strong non-placeholder secret (at least 16 chars) "
+            "in the environment or workspace .env."
+        )
+    return raw
+
+
+SECRET_KEY = _resolve_required_secret_key()
+DEBUG = (_read_env_var("DJANGO_DEBUG") or "0") == "1"
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", "testserver"]
 
 INSTALLED_APPS = [
@@ -93,3 +121,7 @@ LOGOUT_REDIRECT_URL = "/login/"
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_SECURE = (_read_env_var("DJANGO_SECURE_COOKIES") or "0") == "1"
+CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"

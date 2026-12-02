@@ -6,9 +6,9 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-covenant_ai}
       POSTGRES_USER: ${POSTGRES_USER:-covenant_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-covenant_secure_pass_2026}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -23,8 +23,15 @@ services:
     image: redis:7-alpine
     container_name: covenant-redis
     restart: always
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - 'test -n "$$REDIS_PASSWORD" || { echo "REDIS_PASSWORD must be set in .env before starting redis" >&2; exit 1; }; exec redis-server --requirepass "$$REDIS_PASSWORD"'
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -33,13 +40,14 @@ services:
       timeout: 5s
       retries: 5
 
-  # Optional database visual management web UI
+  # Optional local-only database visual management web UI (opt-in via: --profile debug-db)
   adminer:
+    profiles: ["debug-db"]
     image: adminer:latest
     container_name: covenant-adminer
     restart: always
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${ADMINER_PORT:-8080}:8080"
     depends_on:
       postgres:
         condition: service_healthy

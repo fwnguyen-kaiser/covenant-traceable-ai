@@ -257,11 +257,40 @@ class AdminIdentityService:
             c_row = conn.execute("SELECT owner_id FROM cases WHERE id = %s FOR UPDATE;", (str(case_id),)).fetchone()
             if c_row is None:
                 raise CaseNotFoundError("Case not found.")
-            u_row = conn.execute("SELECT is_active, can_release_report FROM users WHERE id = %s;", (str(user_id),)).fetchone()
+            u_row = conn.execute(
+                "SELECT is_active, can_release_report, credentials_verified FROM users WHERE id = %s;",
+                (str(user_id),),
+            ).fetchone()
             if u_row is None:
                 raise NotFoundAppError("Assignee user not found.")
+            if not bool(u_row[0]) or not bool(u_row[2]):
+                raise ValidationAppError("Assignee user must be active with verified credentials.")
             if role == "release_admin" and not bool(u_row[1]):
                 raise ValidationAppError("User must hold report.release before release_admin assignment.")
+
+            # Enforce strict maker-checker separation across case creator/owner and prior run actors.
+            if c_row[0] is not None and UUID(str(c_row[0])) == user_id and role in {"reviewer", "release_admin"}:
+                raise ConflictAppError(
+                    "Maker-checker policy forbids assigning the case owner as reviewer or release_admin."
+                )
+            run_actors = conn.execute(
+                """
+                SELECT bool_or(submitted_by = %s) AS was_submitter,
+                       bool_or(reviewed_by = %s) AS was_reviewer,
+                       bool_or(released_by = %s) AS was_releaser
+                FROM analysis_runs
+                WHERE case_id = %s;
+                """,
+                (str(user_id), str(user_id), str(user_id), str(case_id)),
+            ).fetchone()
+            if run_actors is not None:
+                was_submitter, was_reviewer, was_releaser = (bool(x) for x in run_actors)
+                if role in {"reviewer", "release_admin"} and was_submitter:
+                    raise ConflictAppError("Maker-checker conflict: report submitter cannot serve as reviewer or releaser.")
+                if role in {"analyst", "release_admin"} and was_reviewer:
+                    raise ConflictAppError("Maker-checker conflict: prior reviewer cannot serve as analyst or releaser.")
+                if role in {"analyst", "reviewer"} and was_releaser:
+                    raise ConflictAppError("Maker-checker conflict: prior releaser cannot serve as analyst or reviewer.")
 
             conn.execute(
                 """

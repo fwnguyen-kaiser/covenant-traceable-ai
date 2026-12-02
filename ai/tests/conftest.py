@@ -1,12 +1,23 @@
+import os
 from datetime import date
 from decimal import Decimal
 
 import pytest
 
+from covenant_ai.providers.db_schema import _read_env_var, assert_test_db_url
 from covenant_ai.providers.edgar import (
     TAG_INCOME_CONTINUING,
     EdgarMarketDataProvider,
 )
+
+
+def pytest_configure(config):
+    """Force DB-backed AI tests onto an isolated *_test DB when configured; block dev DB overrides."""
+    explicit_test = os.getenv("COVENANT_TEST_DATABASE_URL") or _read_env_var("COVENANT_TEST_DATABASE_URL")
+    if explicit_test:
+        os.environ["DATABASE_URL"] = assert_test_db_url(explicit_test)
+    elif os.getenv("DATABASE_URL"):
+        os.environ["DATABASE_URL"] = assert_test_db_url(os.getenv("DATABASE_URL"))
 
 
 @pytest.fixture

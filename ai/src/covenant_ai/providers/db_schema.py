@@ -9,9 +9,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from urllib.parse import quote, urlsplit
+
 import psycopg
 
-DEFAULT_DB_URL = "postgresql://covenant_user:covenant_secure_pass_2026@localhost:5432/covenant_ai"
+DEFAULT_DB_URL = "postgresql://covenant_user@127.0.0.1:5432/covenant_ai"
 
 SCHEMA_MIGRATIONS: tuple[str, ...] = (
     """DO $$ DECLARE duplicate_tid text;
@@ -195,6 +197,11 @@ SCHEMA_MIGRATIONS: tuple[str, ...] = (
         UNIQUE (run_id, seq_no)
     );
     """,
+    "ALTER TABLE analysis_runs ADD COLUMN IF NOT EXISTS packet_hmac TEXT;",
+    "ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS packet_hmac TEXT;",
+    "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS chain_seq INT;",
+    "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS prev_event_hash TEXT;",
+    "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS event_hash TEXT;",
 )
 
 
@@ -219,9 +226,35 @@ def _read_env_var(name: str) -> str | None:
 
 
 def normalize_db_url(db_url: str | None = None) -> str:
-    """Resolve DATABASE_URL (env -> .env -> default) and strip SQLAlchemy prefix."""
-    raw = db_url or _read_env_var("DATABASE_URL") or DEFAULT_DB_URL
+    """Resolve DATABASE_URL (env -> .env -> POSTGRES_* -> passwordless local fallback)."""
+    raw = db_url or _read_env_var("DATABASE_URL")
+    if not raw:
+        pg_pw = _read_env_var("POSTGRES_PASSWORD")
+        if pg_pw:
+            pg_user = _read_env_var("POSTGRES_USER") or "covenant_user"
+            pg_host = _read_env_var("POSTGRES_HOST") or "127.0.0.1"
+            pg_port = _read_env_var("POSTGRES_PORT") or "5432"
+            pg_db = _read_env_var("POSTGRES_DB") or "covenant_ai"
+            raw = f"postgresql://{quote(pg_user, safe='')}:{quote(pg_pw, safe='')}@{pg_host}:{pg_port}/{pg_db}"
+        else:
+            raw = DEFAULT_DB_URL
     return raw.replace("postgresql+psycopg://", "postgresql://")
+
+
+def assert_test_db_url(db_url: str | None = None) -> str:
+    """Resolve DB URL and ensure it strictly targets a local '*_test' database."""
+    resolved = normalize_db_url(db_url)
+    parsed = urlsplit(resolved)
+    host = (parsed.hostname or "").lower()
+    if host not in {"localhost", "127.0.0.1", "::1"}:
+        raise RuntimeError(f"Test database must resolve to localhost, got host={host!r}.")
+    dbname = parsed.path.lstrip("/")
+    if not dbname.endswith("_test"):
+        raise RuntimeError(
+            f"Refusing to run test suite against non-test database {dbname!r}. "
+            "Set COVENANT_TEST_DATABASE_URL or DATABASE_URL to a '*_test' database."
+        )
+    return resolved
 
 
 def ensure_domain_schema(db_url: str | None = None) -> None:

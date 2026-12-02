@@ -22,7 +22,7 @@ Legacy local terminal runs (`management_mode = 'legacy_cli'`) remain isolated fr
 3. **Peer Screening (`peer_candidates` -> `peer_rank`):** Multi-factor Rosenbaum & Pearl screening (`covenant_ai.domain.screening`) ranks verified public comps by business fit, size distance (`log_revenue`), EBITDA margin similarity, and leverage (`net_debt_to_ebitda`).
 4. **HITL Checkpoint 2 (`peer_review`):** Analyst approves the candidate cohort (`MIN_PEERS = 3`, recommended `>= 5`) or supplies custom EDGAR tickers with written rationale for out-of-pool selections.
 5. **Deterministic Valuation & Self-Audit:** Python (`Decimal` only) builds GAAP peer EBITDA, EV bridges, quartile bands, Tukey outlier flags, sensitivity, and deterministic takeaways; an optional local narrative layer adds verified commentary before `self_audit` signs off (`pass` / `warn` / `fail`).
-6. **Packet Freeze & Governance:** Completed outputs freeze into `analysis_runs.review_packet` with canonical `SHA-256` digest and UUID5 snapshot copies (`run_id` scoped) for `Submitted -> Reviewed -> Released` review and Markdown/JSON/XLSX export.
+6. **Packet Freeze & Governance:** Completed outputs freeze into `analysis_runs.review_packet` with canonical `SHA-256` digest (plus optional external HMAC-SHA256 signing and hash-chained `report_review_events`) and UUID5 snapshot copies (`run_id` scoped) for strict 3-role maker-checker (`creator/submitter != reviewer != release_admin`) `Submitted -> Reviewed -> Released` approval and Markdown/JSON/XLSX export.
 
 ## Supported Industries (`domain/industry.py`)
 

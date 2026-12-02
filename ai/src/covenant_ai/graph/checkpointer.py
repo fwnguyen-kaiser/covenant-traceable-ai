@@ -51,7 +51,7 @@ def open_postgres_checkpointer(
         conninfo=conn_str,
         min_size=min_size,
         max_size=max_size,
-        kwargs={"autocommit": True, "row_factory": dict_row},
+        kwargs={"autocommit": True, "row_factory": dict_row, "connect_timeout": 5},
     ) as pool:
         saver = PostgresSaver(pool, serde=build_checkpointer_serde())
         if setup:

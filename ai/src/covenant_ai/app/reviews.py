@@ -1,7 +1,7 @@
 """Shared review lifecycle, digest verification, and report release application service."""
 from __future__ import annotations
 
-import hashlib
+import hmac
 import json
 from typing import Any
 from uuid import UUID
@@ -16,12 +16,106 @@ from covenant_ai.app.errors import (
     ValidationAppError,
 )
 from covenant_ai.domain.evidence import inspect_v2_packet_remediation_warnings
-from covenant_ai.providers.postgres_repo import PostgresCaseRepository, packet_sha256_digest
+from covenant_ai.providers.postgres_repo import (
+    PostgresCaseRepository,
+    compute_review_event_hash,
+    packet_sha256_digest,
+    resolve_packet_signing_key,
+    verify_stored_packet_hmac,
+)
 
 
 def compute_packet_digest(packet: dict[str, Any]) -> str:
     """Compute canonical SHA-256 digest matching PostgresCaseRepository.review_report."""
     return packet_sha256_digest(packet)
+
+
+def _next_review_event_link(
+    conn: psycopg.Connection,
+    *,
+    run_id: UUID,
+    stage: str,
+    digest: str | None,
+    actor_id: UUID | None,
+    comment: str | None,
+) -> tuple[int, str, str]:
+    existing_rows = conn.execute(
+        """
+        SELECT stage, digest, actor_id, NULL, actor_type, actor_sid,
+               comment, created_at, prev_event_hash, event_hash, chain_seq
+        FROM report_review_events
+        WHERE run_id = %s
+        ORDER BY chain_seq ASC NULLS LAST, created_at ASC, id ASC;
+        """,
+        (str(run_id),),
+    ).fetchall()
+    if existing_rows and _verify_review_event_chain([r[:10] for r in existing_rows], str(run_id)) == "broken":
+        raise ConflictAppError("Review event audit chain verification failed (possible DB tampering).")
+    prev_seq = max((int(r[10] or 0) for r in existing_rows), default=0)
+    next_seq = max(prev_seq, len(existing_rows)) + 1
+    prev_hash = str(existing_rows[-1][9]) if (existing_rows and existing_rows[-1][9]) else "GENESIS"
+    key = resolve_packet_signing_key()
+    ev_hash = compute_review_event_hash(
+        prev_hash=prev_hash,
+        run_id=run_id,
+        stage=stage,
+        digest=digest,
+        actor_id=actor_id,
+        comment=comment,
+        key=key,
+    )
+    return next_seq, prev_hash, ev_hash
+
+
+def _verify_review_event_chain(ev_rows: list[tuple[Any, ...]], run_id: str) -> str:
+    """Verify hash-chain continuity and HMAC signatures across persisted review events."""
+    key = resolve_packet_signing_key()
+    expected_prev = "GENESIS"
+    saw_hashed = False
+    saw_hmac = False
+    for e in ev_rows:
+        stage, digest, actor_id, _, _, _, comment, _, prev_hash, ev_hash = e
+        if not ev_hash:
+            if saw_hashed:
+                return "broken"
+            continue
+        saw_hashed = True
+        if str(prev_hash or "") != expected_prev:
+            return "broken"
+        ev_hash_s = str(ev_hash)
+        if ev_hash_s.startswith("hmac-sha256:"):
+            if key is None:
+                return "unverified_missing_key"
+            saw_hmac = True
+            expected_hash = compute_review_event_hash(
+                prev_hash=expected_prev,
+                run_id=run_id,
+                stage=str(stage),
+                digest=digest,
+                actor_id=actor_id,
+                comment=comment,
+                key=key,
+            )
+        elif ev_hash_s.startswith("sha256:"):
+            if key is not None:
+                return "broken"
+            expected_hash = compute_review_event_hash(
+                prev_hash=expected_prev,
+                run_id=run_id,
+                stage=str(stage),
+                digest=digest,
+                actor_id=actor_id,
+                comment=comment,
+                key=None,
+            )
+        else:
+            return "broken"
+        if not hmac.compare_digest(ev_hash_s, expected_hash):
+            return "broken"
+        expected_prev = ev_hash_s
+    if not saw_hashed:
+        return "unhashed"
+    return "verified_hmac_sha256" if saw_hmac else "verified_sha256_chain"
 
 
 class ReviewService:
@@ -41,7 +135,12 @@ class ReviewService:
         if actor is not None:
             case_id = self.authz.resolve_case_id_for_thread(thread_id)
             self.authz.require_can_view_case(actor, case_id)
-        pkt = self.repo.review_report(thread_id)
+        try:
+            pkt = self.repo.review_report(thread_id)
+        except ValueError as exc:
+            if "integrity" in str(exc).lower() or "hmac" in str(exc).lower():
+                raise ConflictAppError(str(exc)) from exc
+            raise
         return self._enrich_review_metadata(pkt)
 
     def get_frozen_packet_by_run(
@@ -89,11 +188,12 @@ class ReviewService:
             ).fetchone()
             ev_rows = conn.execute(
                 """
-                SELECT e.stage, e.digest, e.actor_id, u.email, e.actor_type, e.actor_sid, e.comment, e.created_at
+                SELECT e.stage, e.digest, e.actor_id, u.email, e.actor_type, e.actor_sid,
+                       e.comment, e.created_at, e.prev_event_hash, e.event_hash
                 FROM report_review_events e
                 LEFT JOIN users u ON u.id = e.actor_id
                 WHERE e.run_id = %s
-                ORDER BY e.created_at ASC;
+                ORDER BY e.chain_seq ASC NULLS LAST, e.created_at ASC, e.id ASC;
                 """,
                 (str(run_id),),
             ).fetchall()
@@ -107,9 +207,13 @@ class ReviewService:
                 "actor_sid": e[5],
                 "comment": e[6],
                 "created_at": e[7].isoformat(),
+                "event_hash": e[9],
             }
             for e in ev_rows
         ]
+        chain_status = _verify_review_event_chain(ev_rows, str(run_id))
+        if chain_status == "broken":
+            raise ConflictAppError("Review event audit chain verification failed (possible DB tampering).")
         review_status = str(row[0]) if row else "draft"
         if packet.get("release_status") == "approved" and review_status != "released":
             review_status = "released"
@@ -117,6 +221,7 @@ class ReviewService:
             **packet,
             "review_status": review_status,
             "review_comment": row[1] if row else None,
+            "review_chain_status": chain_status,
             "review_events": events,
         }
 
@@ -127,7 +232,7 @@ class ReviewService:
 
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
-                "SELECT status, review_status, review_packet, thread_id FROM analysis_runs WHERE id = %s FOR UPDATE;",
+                "SELECT status, review_status, review_packet, thread_id, packet_hmac FROM analysis_runs WHERE id = %s FOR UPDATE;",
                 (str(run_id),),
             ).fetchone()
             if row is None:
@@ -137,6 +242,13 @@ class ReviewService:
             if str(row[1]) not in {"draft", "changes_requested"}:
                 raise ConflictAppError(f"Cannot submit report from review_status={row[1]!r}.")
             digest = compute_packet_digest(row[2])
+            try:
+                verify_stored_packet_hmac(run_id, digest, row[4])
+            except ValueError as exc:
+                raise ConflictAppError(str(exc)) from exc
+            chain_seq, prev_hash, ev_hash = _next_review_event_link(
+                conn, run_id=run_id, stage="submitted", digest=digest, actor_id=actor.user_id, comment=None
+            )
             conn.execute(
                 """
                 UPDATE analysis_runs
@@ -147,17 +259,18 @@ class ReviewService:
             )
             conn.execute(
                 """
-                INSERT INTO report_review_events (run_id, stage, digest, actor_id, actor_type)
-                VALUES (%s, 'submitted', %s, %s, 'web_user');
+                INSERT INTO report_review_events (
+                    run_id, stage, digest, chain_seq, prev_event_hash, event_hash, actor_id, actor_type
+                ) VALUES (%s, 'submitted', %s, %s, %s, %s, %s, 'web_user');
                 """,
-                (str(run_id), digest, str(actor.user_id)),
+                (str(run_id), digest, chain_seq, prev_hash, ev_hash, str(actor.user_id)),
             )
             conn.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
                 VALUES (%s, 'report_submitted', 'analysis_runs', %s, %s::jsonb);
                 """,
-                (str(actor.user_id), str(run_id), json.dumps({"digest": digest})),
+                (str(actor.user_id), str(run_id), json.dumps({"digest": digest, "event_hash": ev_hash})),
             )
             conn.commit()
         return self.get_frozen_packet(str(row[3]), actor=actor)
@@ -183,18 +296,41 @@ class ReviewService:
 
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
-                "SELECT status, review_status, review_packet, thread_id FROM analysis_runs WHERE id = %s FOR UPDATE;",
+                """
+                SELECT r.status, r.review_status, r.review_packet, r.thread_id,
+                       c.owner_id, r.submitted_by, r.packet_hmac
+                FROM analysis_runs r
+                JOIN cases c ON c.id = r.case_id
+                WHERE r.id = %s FOR UPDATE OF r;
+                """,
                 (str(run_id),),
             ).fetchone()
             if row is None or not row[2]:
                 raise RunNotFoundError("Frozen review packet not found.")
+            c_owner_id, submitted_by, stored_hmac = row[4], row[5], row[6]
+            if c_owner_id is not None and UUID(str(c_owner_id)) == actor.user_id:
+                raise ForbiddenActionError("Maker-checker policy: case owner cannot review their own case.")
+            if submitted_by is not None and UUID(str(submitted_by)) == actor.user_id:
+                raise ForbiddenActionError("Maker-checker policy: report submitter cannot review their own submission.")
             if str(row[1]) != "submitted":
                 raise ConflictAppError(f"Review requires submitted status (current: {row[1]!r}).")
             live_digest = compute_packet_digest(row[2])
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: viewed report differs from frozen snapshot.")
+            try:
+                verify_stored_packet_hmac(run_id, live_digest, stored_hmac)
+            except ValueError as exc:
+                raise ConflictAppError(str(exc)) from exc
 
             new_stage = "reviewed" if approved else "changes_requested"
+            chain_seq, prev_hash, ev_hash = _next_review_event_link(
+                conn,
+                run_id=run_id,
+                stage=new_stage,
+                digest=live_digest,
+                actor_id=actor.user_id,
+                comment=clean_comment or None,
+            )
             conn.execute(
                 """
                 UPDATE analysis_runs
@@ -206,10 +342,20 @@ class ReviewService:
             )
             conn.execute(
                 """
-                INSERT INTO report_review_events (run_id, stage, digest, actor_id, actor_type, comment)
-                VALUES (%s, %s, %s, %s, 'web_user', %s);
+                INSERT INTO report_review_events (
+                    run_id, stage, digest, chain_seq, prev_event_hash, event_hash, actor_id, actor_type, comment
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'web_user', %s);
                 """,
-                (str(run_id), new_stage, live_digest, str(actor.user_id), clean_comment or None),
+                (
+                    str(run_id),
+                    new_stage,
+                    live_digest,
+                    chain_seq,
+                    prev_hash,
+                    ev_hash,
+                    str(actor.user_id),
+                    clean_comment or None,
+                ),
             )
             conn.execute(
                 """
@@ -220,7 +366,7 @@ class ReviewService:
                     str(actor.user_id),
                     f"report_{new_stage}",
                     str(run_id),
-                    json.dumps({"digest": live_digest, "comment": clean_comment}),
+                    json.dumps({"digest": live_digest, "comment": clean_comment, "event_hash": ev_hash}),
                 ),
             )
             conn.commit()
@@ -241,16 +387,34 @@ class ReviewService:
         already_released_tid: str | None = None
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
-                "SELECT status, review_status, review_packet, thread_id FROM analysis_runs WHERE id = %s FOR UPDATE;",
+                """
+                SELECT r.status, r.review_status, r.review_packet, r.thread_id,
+                       c.owner_id, r.submitted_by, r.reviewed_by, r.packet_hmac
+                FROM analysis_runs r
+                JOIN cases c ON c.id = r.case_id
+                WHERE r.id = %s FOR UPDATE OF r;
+                """,
                 (str(run_id),),
             ).fetchone()
             if row is None or not row[2]:
                 raise RunNotFoundError("Frozen review packet not found.")
             packet = row[2]
             thread_id = str(row[3])
+            c_owner_id, submitted_by, reviewed_by, stored_hmac = row[4], row[5], row[6], row[7]
+            forbidden_actors = {
+                UUID(str(uid)) for uid in (c_owner_id, submitted_by, reviewed_by) if uid is not None
+            }
+            if actor.user_id in forbidden_actors:
+                raise ForbiddenActionError(
+                    "Maker-checker policy: release_admin must be distinct from case owner, submitter, and reviewer."
+                )
             live_digest = compute_packet_digest(packet)
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: release must target the exact reviewed digest.")
+            try:
+                verify_stored_packet_hmac(run_id, live_digest, stored_hmac)
+            except ValueError as exc:
+                raise ConflictAppError(str(exc)) from exc
 
             verdict = str(packet.get("audit_verdict") or "").lower()
             if verdict not in {"pass", "warn"}:
@@ -270,6 +434,8 @@ class ReviewService:
                     raise ConflictAppError("Run was already released under a different state.")
             elif cur_stage != "reviewed":
                 raise ConflictAppError(f"Release requires reviewed status (current: {cur_stage!r}).")
+            elif reviewed_by is None:
+                raise ConflictAppError("Release requires a recorded reviewer sign-off.")
 
             if already_released_tid is None:
                 findings = packet.get("audit_findings") or []
@@ -279,6 +445,15 @@ class ReviewService:
                         field_errors={"acknowledge_warnings": "Acknowledge audit warnings to release."},
                     )
 
+                rel_comment = f"Warnings acknowledged ({len(findings)} findings)" if verdict == "warn" else None
+                chain_seq, prev_hash, ev_hash = _next_review_event_link(
+                    conn,
+                    run_id=run_id,
+                    stage="released",
+                    digest=live_digest,
+                    actor_id=actor.user_id,
+                    comment=rel_comment,
+                )
                 conn.execute(
                     """
                     UPDATE analysis_runs
@@ -289,22 +464,26 @@ class ReviewService:
                 )
                 conn.execute(
                     """
-                    INSERT INTO report_approvals (run_id, digest, reviewer_sid, actor_id, actor_type)
-                    VALUES (%s, %s, %s, %s, 'web_user')
+                    INSERT INTO report_approvals (run_id, digest, packet_hmac, reviewer_sid, actor_id, actor_type)
+                    VALUES (%s, %s, %s, %s, %s, 'web_user')
                     ON CONFLICT (run_id) DO NOTHING;
                     """,
-                    (str(run_id), live_digest, f"web:{actor.user_id}", str(actor.user_id)),
+                    (str(run_id), live_digest, stored_hmac, f"web:{actor.user_id}", str(actor.user_id)),
                 )
                 conn.execute(
                     """
-                    INSERT INTO report_review_events (run_id, stage, digest, actor_id, actor_type, comment)
-                    VALUES (%s, 'released', %s, %s, 'web_user', %s);
+                    INSERT INTO report_review_events (
+                        run_id, stage, digest, chain_seq, prev_event_hash, event_hash, actor_id, actor_type, comment
+                    ) VALUES (%s, 'released', %s, %s, %s, %s, %s, 'web_user', %s);
                     """,
                     (
                         str(run_id),
                         live_digest,
+                        chain_seq,
+                        prev_hash,
+                        ev_hash,
                         str(actor.user_id),
-                        f"Warnings acknowledged ({len(findings)} findings)" if verdict == "warn" else None,
+                        rel_comment,
                     ),
                 )
                 conn.execute(
@@ -318,6 +497,7 @@ class ReviewService:
                         json.dumps(
                             {
                                 "digest": live_digest,
+                                "event_hash": ev_hash,
                                 "audit_verdict": verdict,
                                 "warnings_acknowledged": bool(acknowledge_warnings),
                             }

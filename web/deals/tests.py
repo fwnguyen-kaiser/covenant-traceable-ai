@@ -19,13 +19,26 @@ from covenant_ai.app.errors import ForbiddenActionError
 from covenant_ai.app.reviews import ReviewService
 from covenant_ai.app.runs import ValuationRunnerService
 from covenant_ai.providers import postgres as pg_mod
+from covenant_ai.providers.db_schema import _read_env_var, assert_test_db_url
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
 
 from deals.auth_service import (
     activate_legacy_domain_user,
+    load_request_actor,
     provision_web_user,
     set_user_release_capability,
 )
+
+
+def _resolve_test_db_url() -> str:
+    candidate = (
+        os.getenv("COVENANT_TEST_DATABASE_URL")
+        or _read_env_var("COVENANT_TEST_DATABASE_URL")
+        or os.getenv("DATABASE_URL")
+    )
+    if not candidate:
+        raise RuntimeError("Set COVENANT_TEST_DATABASE_URL or DATABASE_URL to a '*_test' database.")
+    return assert_test_db_url(candidate)
 
 
 class SwePlanEndToEndTests(SimpleTestCase):
@@ -35,9 +48,7 @@ class SwePlanEndToEndTests(SimpleTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.db_url = os.getenv("DATABASE_URL") or (
-            "postgresql://covenant_user:covenant_secure_pass_2026@localhost:5432/covenant_ai_test"
-        )
+        self.db_url = _resolve_test_db_url()
         os.environ["DATABASE_URL"] = self.db_url
         self.repo = PostgresCaseRepository(db_url=self.db_url)
         self.admin_svc = AdminIdentityService(self.db_url)
@@ -45,7 +56,7 @@ class SwePlanEndToEndTests(SimpleTestCase):
         self.reviews = ReviewService(self.repo)
 
         self.tag = uuid4().hex[:8]
-        self.pw = "CovenantPass2026!"
+        self.pw = f"TestPw-{uuid4().hex[:12]}!"
         self.admin_u, self.admin_id = provision_web_user(
             email=f"admin.{self.tag}@test.local",
             password=self.pw,
@@ -572,3 +583,178 @@ class SwePlanEndToEndTests(SimpleTestCase):
             pkt_draft["valuation"]["ev_mid"],
         )
         self.assertEqual(len(alice.get(f"/api/cases/{cid}/runs").json()["runs"]), runs_before_r2 + 1)
+
+    def test_security_negative_rbac_maker_checker_hmac_tamper_and_seed_demo_guards(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        from django.test import override_settings
+
+        from covenant_ai.app.errors import ConflictAppError
+
+        alice = self._login_client(self.alice_u.email)
+        bob = self._login_client(self.bob_u.email)
+        carol = self._login_client(self.carol_u.email)
+        adm = self._login_client(self.admin_u.email)
+        anon = Client(enforce_csrf_checks=True)
+        anon.get("/login/")
+        anon_csrf = anon.cookies["csrftoken"].value
+
+        # 1. Anonymous callers receive 401 across all protected endpoints
+        self.assertEqual(anon.get("/api/cases").status_code, 401)
+        self.assertEqual(anon.post("/api/cases", data="{}", content_type="application/json", HTTP_X_CSRFTOKEN=anon_csrf).status_code, 401)
+        self.assertEqual(anon.get("/api/reviews/queue").status_code, 401)
+        self.assertEqual(anon.get("/api/admin/users").status_code, 401)
+
+        # 2. Analyst and Reviewer receive 403 across all admin endpoints
+        for non_admin in (alice, carol):
+            self.assertEqual(non_admin.get("/api/admin/users").status_code, 403)
+            self.assertEqual(non_admin.get("/api/admin/cases").status_code, 403)
+            self.assertEqual(non_admin.get("/api/admin/audit-logs").status_code, 403)
+            self.assertEqual(
+                self._post_json(non_admin, f"/api/admin/users/{self.bob_id}/release-permission", {"can_release_report": True}).status_code,
+                403,
+            )
+
+        # 3. Signed frozen run setup under COVENANT_PACKET_SIGNING_KEY
+        prev_key = os.environ.get("COVENANT_PACKET_SIGNING_KEY")
+        os.environ["COVENANT_PACKET_SIGNING_KEY"] = "integration-test-hmac-secret-key-2026"
+        try:
+            c_res = self._post_json(
+                alice,
+                "/api/cases",
+                {
+                    "company_name": "Maker Checker Co",
+                    "intake_answers": {
+                        "industry": "industrial_machinery",
+                        "geography": "US",
+                        "ebitda_period": "FY",
+                        "revenue": "30000000",
+                        "ebitda": "4500000",
+                        "business_description": "Valves and pumps",
+                    },
+                },
+            )
+            self.assertEqual(c_res.status_code, 201)
+            cid = c_res.json()["case_id"]
+            self.created_case_ids.append(cid)
+
+            # Maker-checker on case assignment: owner Alice CANNOT be assigned reviewer or release_admin
+            self.assertEqual(
+                self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.alice_id), "role": "reviewer"}).status_code,
+                409,
+            )
+            self._post_json(adm, f"/api/admin/users/{self.alice_id}/release-permission", {"can_release_report": True})
+            self.assertEqual(
+                self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.alice_id), "role": "release_admin"}).status_code,
+                409,
+            )
+
+            self.assertEqual(
+                self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.carol_id), "role": "reviewer"}).status_code,
+                200,
+            )
+            self.assertEqual(
+                self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.admin_id), "role": "release_admin"}).status_code,
+                200,
+            )
+
+            # Start run & advance to completion
+            r = self._post_json(alice, f"/api/cases/{cid}/runs", {}).json()
+            rid = r["run_id"]
+            self.created_threads.append(r["thread_id"])
+            p1 = r["pending_action"]
+
+            # Assigned Reviewer (Carol) cannot mutate case or answer HITL turns; unrelated Bob gets 404 everywhere
+            self.assertEqual(
+                carol.patch(
+                    f"/api/cases/{cid}",
+                    data=json.dumps({"company_name": "Hijacked"}),
+                    content_type="application/json",
+                    HTTP_X_CSRFTOKEN=carol.cookies["csrftoken"].value,
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self._post_json(carol, f"/api/runs/{rid}/messages", {"client_message_id": f"c-{uuid4().hex}", "prompt_id": p1["prompt_id"], "answer": "industrial_machinery"}).status_code,
+                403,
+            )
+            self.assertEqual(bob.get(f"/api/runs/{rid}").status_code, 404)
+            self.assertEqual(
+                self._post_json(bob, f"/api/cases/{cid}/archive", {}).status_code,
+                404,
+            )
+            self.assertEqual(
+                bob.delete(f"/api/cases/{cid}", HTTP_X_CSRFTOKEN=bob.cookies["csrftoken"].value).status_code,
+                404,
+            )
+
+            t1 = self._post_json(alice, f"/api/runs/{rid}/messages", {
+                "client_message_id": f"a1-{uuid4().hex}",
+                "prompt_id": p1["prompt_id"],
+                "answer": "industrial_machinery",
+            }).json()
+            p2 = t1["pending_action"]
+            t2 = self._post_json(alice, f"/api/runs/{rid}/messages", {
+                "client_message_id": f"a2-{uuid4().hex}",
+                "prompt_id": p2["prompt_id"],
+                "answer": p2["payload"]["selected_peers"],
+            }).json()
+            self.assertEqual(t2["status"], "completed")
+
+            # Reviewer cannot submit report (403); Alice submits cleanly
+            self.assertEqual(self._post_json(carol, f"/api/runs/{rid}/submit", {}).status_code, 403)
+            pkt = self._post_json(alice, f"/api/runs/{rid}/submit", {}).json()
+            self.assertEqual(pkt["signature_status"], "verified_hmac_sha256")
+            self.assertEqual(pkt["review_chain_status"], "verified_hmac_sha256")
+            digest = pkt["digest"]
+
+            # Even if Carol were later reassigned release_admin after reviewing, maker-checker rejects release (409/403)
+            self._post_json(carol, f"/api/runs/{rid}/review", {"digest": digest, "comment": "Checked"})
+            self._post_json(adm, f"/api/admin/users/{self.carol_id}/release-permission", {"can_release_report": True})
+            self.assertEqual(
+                self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.carol_id), "role": "release_admin"}).status_code,
+                409,
+            )
+
+            # Even if an attacker mutated case_memberships directly in SQL so Alice appears as reviewer,
+            # run/owner maker-checker in ReviewService + authz still rejects Alice self-reviewing
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute(
+                    "UPDATE case_memberships SET role = 'reviewer' WHERE case_id = %s AND user_id = %s;",
+                    (cid, str(self.alice_id)),
+                )
+                conn.execute("UPDATE analysis_runs SET review_status = 'submitted' WHERE id = %s;", (rid,))
+                conn.commit()
+            alice_actor = load_request_actor(self.alice_u, self.db_url)
+            with self.assertRaises(ForbiddenActionError):
+                self.reviews.review_decision(alice_actor, UUID(rid), digest=digest, approved=True)
+
+            # Tampering review_packet directly in DB breaks external HMAC verification -> 409 Conflict
+            with psycopg.connect(self.db_url) as conn:
+                conn.execute(
+                    "UPDATE analysis_runs SET review_packet = jsonb_set(review_packet, '{valuation,ev_mid}', '\"999999999\"') WHERE id = %s;",
+                    (rid,),
+                )
+                conn.commit()
+            self.assertEqual(bob.get(f"/api/runs/{rid}/report").status_code, 404)
+            self.assertEqual(adm.get(f"/api/runs/{rid}/report").status_code, 409)
+            with self.assertRaises(ConflictAppError):
+                self.reviews.get_frozen_packet_by_run(UUID(rid), actor=load_request_actor(self.admin_u, self.db_url))
+
+            # 4. seed_demo refuses DEBUG=False and refuses non-localhost DB even with --force
+            with override_settings(DEBUG=False):
+                with self.assertRaises(CommandError):
+                    call_command("seed_demo")
+            prev_db = os.environ["DATABASE_URL"]
+            try:
+                os.environ["DATABASE_URL"] = "postgresql://u:p@remote.example.com:5432/covenant_ai_test"
+                with override_settings(DEBUG=True):
+                    with self.assertRaises(CommandError):
+                        call_command("seed_demo", force=True)
+            finally:
+                os.environ["DATABASE_URL"] = prev_db
+        finally:
+            if prev_key is None:
+                os.environ.pop("COVENANT_PACKET_SIGNING_KEY", None)
+            else:
+                os.environ["COVENANT_PACKET_SIGNING_KEY"] = prev_key
