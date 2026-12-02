@@ -27,7 +27,7 @@ Push-Location ai
 .\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --method-version cover-gaap-v2 --offline
 
 # Re-seed isolated test database cleanly using a placeholder/env test password
-.\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --db-url "postgresql://covenant_test_user:<your-test-db-password>@localhost:5432/covenant_ai_test" --method-version cover-gaap-v3 --offline
+.\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --db-url "postgresql://covenant_test_user:<your-test-db-password>@127.0.0.1:5432/covenant_ai_test" --method-version cover-gaap-v3 --offline
 Pop-Location
 ```
 

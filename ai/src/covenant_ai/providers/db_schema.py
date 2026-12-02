@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 
 import psycopg
 
-DEFAULT_DB_URL = "postgresql://covenant_user@localhost:5432/covenant_ai"
+DEFAULT_DB_URL = "postgresql://covenant_user@127.0.0.1:5432/covenant_ai"
 
 SCHEMA_MIGRATIONS: tuple[str, ...] = (
     """DO $$ DECLARE duplicate_tid text;
@@ -232,7 +232,7 @@ def normalize_db_url(db_url: str | None = None) -> str:
         pg_pw = _read_env_var("POSTGRES_PASSWORD")
         if pg_pw:
             pg_user = _read_env_var("POSTGRES_USER") or "covenant_user"
-            pg_host = _read_env_var("POSTGRES_HOST") or "localhost"
+            pg_host = _read_env_var("POSTGRES_HOST") or "127.0.0.1"
             pg_port = _read_env_var("POSTGRES_PORT") or "5432"
             pg_db = _read_env_var("POSTGRES_DB") or "covenant_ai"
             raw = f"postgresql://{quote(pg_user, safe='')}:{quote(pg_pw, safe='')}@{pg_host}:{pg_port}/{pg_db}"

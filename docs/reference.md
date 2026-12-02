@@ -78,8 +78,8 @@ Defaults live in [`.env.example`](../.env.example). Variables checked across `db
 
 | Variable | Default / Location | Purpose |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | `postgresql://covenant_user@localhost:5432/covenant_ai` *(set creds in `.env`)* | Primary PostgreSQL URI (must resolve to localhost) |
-| `COVENANT_TEST_DATABASE_URL` | `postgresql://covenant_test_user@localhost:5432/covenant_ai_test` | Isolated `*_test` PostgreSQL URI enforced by `assert_test_db_url()` |
+| `DATABASE_URL` | `postgresql://covenant_user@127.0.0.1:5432/covenant_ai` *(set creds in `.env`)* | Primary PostgreSQL URI (must resolve to localhost) |
+| `COVENANT_TEST_DATABASE_URL` | `postgresql://covenant_test_user@127.0.0.1:5432/covenant_ai_test` | Isolated `*_test` PostgreSQL URI enforced by `assert_test_db_url()` |
 | `LANGGRAPH_CHECKPOINTER_URI` | Matches local Postgres URI | `PostgresSaver` checkpoint database URI |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | `covenant_ai`, `covenant_user`, *(required in `.env`)*, `5432` | Docker Compose PostgreSQL bootstrap env |
 | `REDIS_PASSWORD` | *(required when `post-mvp` profile enabled)* | Redis `requirepass` secret for Docker Compose |

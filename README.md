@@ -88,7 +88,7 @@ Full variable catalog: [`.env.example`](.env.example), [`docs/reference.md`](doc
 Tests enforce a dedicated `*_test` database (`assert_test_db_url`) and refuse to run against non-test databases (`covenant_ai`):
 
 ```powershell
-$env:COVENANT_TEST_DATABASE_URL = "postgresql://covenant_test_user:<your-test-db-password>@localhost:5432/covenant_ai_test"
+$env:COVENANT_TEST_DATABASE_URL = "postgresql://covenant_test_user:<your-test-db-password>@127.0.0.1:5432/covenant_ai_test"
 $env:DATABASE_URL = $env:COVENANT_TEST_DATABASE_URL
 $env:LANGGRAPH_CHECKPOINTER_URI = $env:COVENANT_TEST_DATABASE_URL
 

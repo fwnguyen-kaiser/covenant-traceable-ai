@@ -655,15 +655,20 @@ class PostgresCaseRepository:
 
                 if status == "completed" and state.get("explanation"):
                     packet = make_review_packet(run_id, state) if state.get("integrity_version") == 2 else None
+                    packet_json = _to_jsonb(packet) if packet is not None else None
                     signing_key = resolve_packet_signing_key() if packet is not None else None
                     packet_sig = (
-                        compute_packet_hmac(run_id, packet_sha256_digest(packet), signing_key)
-                        if packet is not None and signing_key is not None
+                        compute_packet_hmac(
+                            run_id,
+                            packet_sha256_digest(json.loads(packet_json)),
+                            signing_key,
+                        )
+                        if packet_json is not None and signing_key is not None
                         else None
                     )
                     cur.execute(
                         "UPDATE analysis_runs SET review_packet=%s::jsonb, packet_hmac=%s WHERE id=%s",
-                        (_to_jsonb(packet) if packet else None, packet_sig, run_id),
+                        (packet_json, packet_sig, run_id),
                     )
 
                 if isinstance(val, dict) and val.get("ev_low") is not None:

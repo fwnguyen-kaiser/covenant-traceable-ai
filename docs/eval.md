@@ -35,7 +35,7 @@ Pop-Location
 Always target an isolated test database (such as `covenant_ai_test` pre-seeded with `seed_db --method-version cover-gaap-v3 --offline`) before running integration suites:
 
 ```powershell
-$env:COVENANT_TEST_DATABASE_URL = "postgresql://covenant_test_user:<your-test-db-password>@localhost:5432/covenant_ai_test"
+$env:COVENANT_TEST_DATABASE_URL = "postgresql://covenant_test_user:<your-test-db-password>@127.0.0.1:5432/covenant_ai_test"
 $env:DATABASE_URL = $env:COVENANT_TEST_DATABASE_URL
 $env:LANGGRAPH_CHECKPOINTER_URI = $env:COVENANT_TEST_DATABASE_URL
 ```
