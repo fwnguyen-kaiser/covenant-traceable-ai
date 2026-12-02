@@ -1,8 +1,9 @@
 """Deterministic and live probe runner for Project Covenant AI benchmarks."""
 from __future__ import annotations
 
-import json
 import time
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -55,6 +56,11 @@ class EvalCaseResult:
     duration_ms: float
     passed: bool
     error: str | None = None
+    audit_retry_count: int = 0
+    first_pass: bool = False
+    rate_limit_retries: int = 0
+    llm_calls: int = 0
+    failure_rules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,6 +78,20 @@ class EvalSuiteSummary:
         return sum(1 for r in self.results if r.passed)
 
     @property
+    def first_pass_rate_pct(self) -> float:
+        if not self.results:
+            return 0.0
+        first = sum(1 for r in self.results if r.first_pass)
+        return (first / len(self.results)) * 100.0
+
+    @property
+    def retry_rate_pct(self) -> float:
+        if not self.results:
+            return 0.0
+        retried = sum(1 for r in self.results if r.audit_retry_count > 0)
+        return (retried / len(self.results)) * 100.0
+
+    @property
     def audit_clean_rate_pct(self) -> float:
         if not self.results:
             return 0.0
@@ -87,6 +107,21 @@ class EvalSuiteSummary:
             return 0.0
         fb = sum(1 for r in self.results if r.fallback_used)
         return (fb / len(self.results)) * 100.0
+
+    @property
+    def total_rate_limit_retries(self) -> int:
+        return sum(r.rate_limit_retries for r in self.results)
+
+    @property
+    def total_llm_calls(self) -> int:
+        return sum(r.llm_calls for r in self.results)
+
+    @property
+    def rule_counts(self) -> dict[str, int]:
+        counts: Counter[str] = Counter()
+        for r in self.results:
+            counts.update(r.failure_rules)
+        return dict(sorted(counts.items()))
 
     @property
     def total_duration_ms(self) -> float:
@@ -150,11 +185,49 @@ class _HybridEvalLLMClient:
         )
 
 
+class _TelemetryLLMProxy:
+    """Transparent telemetry wrapper counting per-case model calls and 429 retries."""
+
+    def __init__(self, inner: LLMClient) -> None:
+        self._inner = inner
+        self.local_only = getattr(inner, "local_only", False)
+        self.config = inner.config
+        self.llm_calls = 0
+        self.rate_limit_retries = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def generate_structured(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str,
+        schema: Any,
+        task_name: str,
+        trace_id: str | None = None,
+    ) -> Any:
+        self.llm_calls += 1
+        try:
+            return self._inner.generate_structured(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                schema=schema,
+                task_name=task_name,
+                trace_id=trace_id,
+            )
+        finally:
+            meta = getattr(self._inner, "last_call_metadata", None)
+            if isinstance(meta, dict):
+                self.rate_limit_retries += int(meta.get("rate_limit_retries") or 0)
+
+
 def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) -> EvalCaseResult:
     """Execute one benchmark end-to-end across intake -> HITL -> valuation -> explain -> audit."""
     started = time.perf_counter()
-    active_llm: LLMClient = llm_client or _HybridEvalLLMClient(spec.scripted_intake)
-    require_local_client(active_llm)
+    raw_llm: LLMClient = llm_client or _HybridEvalLLMClient(spec.scripted_intake)
+    require_local_client(raw_llm)
+    active_llm = _TelemetryLLMProxy(raw_llm)
     provider = _build_fixture_provider(spec.peer_tickers)
     app = create_valuation_graph(provider, checkpointer=MemorySaver(), llm_client=active_llm)
     cfg = {"configurable": {"thread_id": f"eval-{spec.case_id}"}}
@@ -185,6 +258,12 @@ def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) ->
         risk_codes = tuple(val.get("risk_codes") or ())
         audit_verdict = str(final.get("audit_verdict") or "unknown").lower()
         fallback_used = bool(final.get("audit_fallback_used"))
+        audit_retry_count = int(final.get("audit_retry_count") or 0)
+        failure_rules = tuple(
+            str(f.get("rule"))
+            for f in (final.get("audit_findings") or ())
+            if isinstance(f, dict) and f.get("rule")
+        )
         norm_ebitda = Decimal(str(final.get("target_ebitda") or "0"))
         expected_ebitda = Decimal(spec.expected_normalized_ebitda)
 
@@ -203,6 +282,7 @@ def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) ->
             and audit_verdict in {AuditVerdict.PASS.value, AuditVerdict.WARN.value}
             and not fallback_used
         )
+        first_pass = passed and audit_retry_count == 0
         err = None if passed else f"intake_ok={intake_ok}, missing_risks={sorted(missing_risks)}, fallback={fallback_used}"
         return EvalCaseResult(
             case_id=spec.case_id,
@@ -218,6 +298,11 @@ def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) ->
             duration_ms=round((time.perf_counter() - started) * 1000, 1),
             passed=passed,
             error=err,
+            audit_retry_count=audit_retry_count,
+            first_pass=first_pass,
+            rate_limit_retries=active_llm.rate_limit_retries,
+            llm_calls=active_llm.llm_calls,
+            failure_rules=failure_rules,
         )
     except Exception as exc:
         return EvalCaseResult(
@@ -234,6 +319,11 @@ def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) ->
             duration_ms=round((time.perf_counter() - started) * 1000, 1),
             passed=False,
             error=f"{type(exc).__name__}: {exc}",
+            audit_retry_count=0,
+            first_pass=False,
+            rate_limit_retries=active_llm.rate_limit_retries,
+            llm_calls=active_llm.llm_calls,
+            failure_rules=(),
         )
 
 
@@ -241,8 +331,17 @@ def run_eval_suite(
     cases_dir: Path | None = None,
     *,
     llm_client: LLMClient | None = None,
+    case_ids: Sequence[str] | None = None,
+    inter_case_sleep_s: float = 0.0,
 ) -> EvalSuiteSummary:
-    """Execute all configured benchmark fixtures and aggregate metrics."""
+    """Execute configured benchmark fixtures and aggregate metrics."""
     specs = load_eval_cases(cases_dir)
-    results = tuple(run_eval_case(spec, llm_client=llm_client) for spec in specs)
-    return EvalSuiteSummary(results=results)
+    if case_ids:
+        wanted = set(case_ids)
+        specs = [s for s in specs if s.case_id in wanted]
+    results: list[EvalCaseResult] = []
+    for idx, spec in enumerate(specs):
+        if idx > 0 and inter_case_sleep_s > 0:
+            time.sleep(inter_case_sleep_s)
+        results.append(run_eval_case(spec, llm_client=llm_client))
+    return EvalSuiteSummary(results=tuple(results))
