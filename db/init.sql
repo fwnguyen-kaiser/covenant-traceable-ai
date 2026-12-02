@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
     ai_run_id VARCHAR(100),
     review_packet JSONB,
     thread_id VARCHAR(100), -- LangGraph checkpoint thread_id
+    packet_hmac TEXT,
     submitted_at TIMESTAMP WITH TIME ZONE,
     submitted_by UUID REFERENCES users(id) ON DELETE SET NULL,
     reviewed_at TIMESTAMP WITH TIME ZONE,
@@ -187,6 +188,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_decision_event ON audit_logs(entity_id,dec
 CREATE TABLE IF NOT EXISTS report_approvals (
     run_id UUID PRIMARY KEY REFERENCES analysis_runs(id) ON DELETE CASCADE,
     digest TEXT NOT NULL,
+    packet_hmac TEXT,
     reviewer_sid TEXT NOT NULL,
     actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
     actor_type VARCHAR(20) NOT NULL DEFAULT 'windows_sid',
@@ -198,6 +200,9 @@ CREATE TABLE IF NOT EXISTS report_review_events (
     run_id UUID NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
     stage VARCHAR(30) NOT NULL CHECK (stage IN ('submitted', 'reviewed', 'changes_requested', 'released')),
     digest TEXT,
+    chain_seq INT,
+    prev_event_hash TEXT,
+    event_hash TEXT,
     actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
     actor_type VARCHAR(20) NOT NULL DEFAULT 'web_user',
     actor_sid TEXT,

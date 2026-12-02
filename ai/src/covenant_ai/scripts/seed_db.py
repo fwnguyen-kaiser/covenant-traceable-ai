@@ -24,7 +24,6 @@ from covenant_ai.providers.db_schema import ensure_domain_schema, normalize_db_u
 from covenant_ai.providers.edgar import EdgarMarketDataProvider
 from covenant_ai.providers.edgar_manifest import ProviderMode
 
-DEFAULT_DB_URL = "postgresql://covenant_user:covenant_secure_pass_2026@localhost:5432/covenant_ai"
 MIN_SEED_PEERS_PER_INDUSTRY = 8
 MIN_SEED_PEERS_PER_INDUSTRY_V3 = 5
 SKIPPED_INDUSTRIES: dict[str, str] = {}

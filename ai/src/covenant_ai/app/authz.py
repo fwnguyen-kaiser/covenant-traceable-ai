@@ -143,7 +143,10 @@ class AuthorizationService:
 
     def require_can_mutate_case_analysis(self, actor: ActorContext, case_id: UUID) -> CaseAccess:
         access = self.resolve_case_access(actor, case_id)
-        if not (access.owner_id == actor.user_id or access.membership_role == "analyst"):
+        if access.membership_role in {"reviewer", "release_admin"}:
+            raise ForbiddenActionError("Reviewers and release_admins cannot mutate analyst case data.")
+        is_pure_owner = access.owner_id == actor.user_id and access.membership_role in {None, "analyst"}
+        if not (is_pure_owner or access.membership_role == "analyst"):
             raise ForbiddenActionError("Analyst ownership or analyst case assignment required.")
         return access
 
@@ -154,6 +157,8 @@ class AuthorizationService:
         access = self.resolve_case_access(actor, case_id)
         if access.membership_role != "reviewer":
             raise ForbiddenActionError("Assigned reviewer membership on this case is required.")
+        if access.owner_id == actor.user_id:
+            raise ForbiddenActionError("Maker-checker policy forbids case owner from reviewing their own case.")
         return access
 
     def require_can_release_report(self, actor: ActorContext, case_id: UUID) -> CaseAccess:
@@ -162,6 +167,8 @@ class AuthorizationService:
             raise ForbiddenActionError("Account lacks the report.release permission.")
         if access.membership_role != "release_admin":
             raise ForbiddenActionError("Release requires release_admin assignment on this case.")
+        if access.owner_id == actor.user_id:
+            raise ForbiddenActionError("Maker-checker policy forbids case owner from releasing their own case.")
         return access
 
     def require_can_archive_or_restore(self, actor: ActorContext, case_id: UUID) -> CaseAccess:

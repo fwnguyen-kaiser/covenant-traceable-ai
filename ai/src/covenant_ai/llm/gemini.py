@@ -43,7 +43,14 @@ def _classify_gemini_error(exc: Exception, *, task_name: str, model_name: str) -
 
 
 class GeminiClient:
-    """Single-SDK structured output client backed by google-genai."""
+    """Explicit opt-in remote Google GenAI SDK client (`local_only = False`).
+
+    CONFIDENTIALITY NOTICE: This adapter transmits prompt text to external Google
+    Gemini API servers and is intentionally rejected by `require_local_client()`.
+    Never pass confidential M&A client data without explicit compliance approval.
+    """
+
+    local_only: bool = False
 
     def __init__(
         self,

@@ -70,23 +70,26 @@
 | `python -m covenant_ai.scripts.discover_peers` | Screen candidate SEC peers and update snapshots (`--dry-run` supported) |
 | `python -m covenant_ai.scripts.verify_peer_pool` | Verify SEC SIC/exchange/filing eligibility of candidate tickers |
 | `python -m covenant_ai.scripts.curate_peers` | Curate and enrich `peer_verification.json` metadata |
-| `python web/manage.py seed_demo` | Create the 4 demo accounts (`CovenantDemo2026!`) and 2 isolated demo cases |
+| `python web/manage.py seed_demo` | Create the 4 demo accounts and 2 isolated demo cases (requires `DJANGO_DEBUG=1` or `--force`, localhost DB only; password from `--password`, `COVENANT_DEMO_PASSWORD`, or ephemeral generated string) |
 
 ## Environment Variables
 
-Defaults live in [`.env.example`](../.env.example). Variables checked across `db_schema.py`, `llm/client.py`, `providers/edgar*.py`, and `covenant_web/settings.py`:
+Defaults live in [`.env.example`](../.env.example). Variables checked across `db_schema.py`, `llm/client.py`, `providers/edgar*.py`, `postgres_repo.py`, and `covenant_web/settings.py`:
 
 | Variable | Default / Location | Purpose |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | `postgresql://covenant_user:...@localhost:5432/covenant_ai` | Primary PostgreSQL URI (must resolve to localhost) |
+| `DATABASE_URL` | `postgresql://covenant_user@localhost:5432/covenant_ai` *(set creds in `.env`)* | Primary PostgreSQL URI (must resolve to localhost) |
+| `COVENANT_TEST_DATABASE_URL` | `postgresql://covenant_test_user@localhost:5432/covenant_ai_test` | Isolated `*_test` PostgreSQL URI enforced by `assert_test_db_url()` |
 | `LANGGRAPH_CHECKPOINTER_URI` | Matches local Postgres URI | `PostgresSaver` checkpoint database URI |
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | `covenant_ai`, `covenant_user`, `5432` | Docker Compose PostgreSQL bootstrap env |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_PORT` | `covenant_ai`, `covenant_user`, *(required in `.env`)*, `5432` | Docker Compose PostgreSQL bootstrap env |
+| `REDIS_PASSWORD` | *(required when `post-mvp` profile enabled)* | Redis `requirepass` secret for Docker Compose |
+| `COVENANT_PACKET_SIGNING_KEY` | Unset (optional) | External HMAC-SHA256 signing key for tamper-evident review packets and chains |
 | `SEC_USER_AGENT` | `YourName your-email@example.com` | Required by SEC Fair Access policy |
 | `EDGAR_CACHE_DIR` | `ai/src/covenant_ai/.edgar_cache` | Override EDGAR payload disk cache directory |
 | `COVENANT_DATA_DIR` | Package root | Override writable data directory fallback for EDGAR cache/manifests |
 | `MARKET_PRICE_SNAPSHOT_CSV` | `ai/market_price_snapshots.csv` | Override historical closing-price CSV path |
-| `GEMINI_API_KEY` | Unset (optional) | Live Google GenAI SDK key when explicitly constructed locally |
+| `GEMINI_API_KEY` | Unset (OFF by default) | Live Google GenAI SDK key; `require_local_client()` blocks remote calls unless explicitly bypassed (external data transfer risk) |
 | `COVENANT_FAST_MODEL` | `gemini-2.5-flash` | Model tier for `FAST_INTERACTIVE` tasks (`intake`, `self_audit`) |
 | `COVENANT_WRITER_MODEL` | Falls back to `COVENANT_FAST_MODEL` | Model tier for `WRITER_LONGFORM` commentary (`explain_narrative`) |
 | `COVENANT_LLM_MODEL` | Unset | Forces a single model ID across both workloads |
-| `DJANGO_SECRET_KEY`, `DJANGO_DEBUG` | Dev default / `1` | Django cookie/CSRF signing key and debug mode (`settings.py`) |
+| `DJANGO_SECRET_KEY`, `DJANGO_DEBUG` | *(required, crashes if missing)* / `0` (`False`) | Django cookie/CSRF signing key (`>= 16` chars) and strict production-safe debug default |

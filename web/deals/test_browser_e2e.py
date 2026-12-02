@@ -16,6 +16,7 @@ from django.contrib.staticfiles.handlers import StaticFilesHandler
 from django.core.wsgi import get_wsgi_application
 
 from covenant_ai.app.admin import AdminIdentityService
+from covenant_ai.providers.db_schema import _read_env_var, assert_test_db_url
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
 from deals.auth_service import provision_web_user
 
@@ -44,15 +45,20 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
     if browser_exe is None:
         pytest.skip("No local Chrome or Edge binary found for headless browser E2E.")
 
-    db_url = os.getenv("DATABASE_URL") or (
-        "postgresql://covenant_user:covenant_secure_pass_2026@localhost:5432/covenant_ai_test"
+    candidate = (
+        os.getenv("COVENANT_TEST_DATABASE_URL")
+        or _read_env_var("COVENANT_TEST_DATABASE_URL")
+        or os.getenv("DATABASE_URL")
     )
+    if not candidate:
+        raise RuntimeError("Set COVENANT_TEST_DATABASE_URL or DATABASE_URL to a '*_test' database.")
+    db_url = assert_test_db_url(candidate)
     os.environ["DATABASE_URL"] = db_url
     repo = PostgresCaseRepository(db_url=db_url)
     admin_svc = AdminIdentityService(db_url)
 
     tag = uuid4().hex[:8]
-    pw = "BrowserE2E2026!"
+    pw = f"E2EPw-{uuid4().hex[:12]}!"
     _, admin_id = provision_web_user(
         email=f"dave.{tag}@e2e.local",
         password=pw,

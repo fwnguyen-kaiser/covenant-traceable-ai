@@ -1,5 +1,9 @@
-# Django Web delivery layer & frozen XLSX export dependencies (install alongside editable ai/)
-django>=5.2,<6.0
-openpyxl>=3.1
+# Django Web delivery layer & frozen XLSX export dependencies (pinned for reproducible installs & pip-audit)
+Django==5.2.19
+openpyxl==3.1.5
+asgiref==3.13.0
+et_xmlfile==2.0.0
+sqlparse==0.6.1
+tzdata==2026.6
 # Optional for P7 browser E2E automation:
-# playwright>=1.48
+# playwright==1.65.2

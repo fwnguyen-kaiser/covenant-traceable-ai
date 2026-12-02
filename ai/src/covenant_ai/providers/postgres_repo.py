@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 import hashlib
+import hmac
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -21,7 +22,7 @@ from covenant_ai.domain.evidence import DEFAULT_METHOD_VERSION
 from covenant_ai.domain.models import CompanyProfile, FinancialDatapoint
 from covenant_ai.domain.screening import PeerScreeningScore
 from covenant_ai.providers.reviewer import authorized_windows_reviewer
-from covenant_ai.providers.db_schema import ensure_domain_schema, normalize_db_url
+from covenant_ai.providers.db_schema import _read_env_var, ensure_domain_schema, normalize_db_url
 
 
 def _coerce_uuid(raw_id: Any) -> UUID:
@@ -51,6 +52,70 @@ def packet_sha256_digest(packet: dict[str, Any]) -> str:
     """Compute canonical SHA-256 fingerprint for a stored analysis_runs.review_packet."""
     encoded = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def resolve_packet_signing_key() -> bytes | None:
+    """Load external HMAC-SHA256 signing key from env or workspace .env."""
+    raw = (_read_env_var("COVENANT_PACKET_SIGNING_KEY") or "").strip()
+    if not raw or raw.lower() in {"changeme", "<generate-random-hmac-signing-key-min-32-chars>"}:
+        return None
+    return raw.encode("utf-8")
+
+
+def compute_packet_hmac(run_id: UUID | str, digest: str, key: bytes) -> str:
+    """Compute external-keyed HMAC-SHA256 binding run_id to its canonical packet digest."""
+    payload = f"covenant-packet-v1:{run_id}:{digest}".encode("utf-8")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def compute_review_event_hash(
+    *,
+    prev_hash: str,
+    run_id: UUID | str,
+    stage: str,
+    digest: str | None,
+    actor_id: UUID | str | None,
+    comment: str | None,
+    key: bytes | None = None,
+) -> str:
+    """Compute tamper-evident hash chain link (HMAC-SHA256 when keyed, else SHA-256)."""
+    canonical = json.dumps(
+        {
+            "prev": prev_hash,
+            "run_id": str(run_id),
+            "stage": stage,
+            "digest": digest,
+            "actor_id": str(actor_id) if actor_id else None,
+            "comment": comment or None,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    if key is not None:
+        return "hmac-sha256:" + hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def verify_stored_packet_hmac(
+    run_id: UUID | str,
+    digest: str,
+    stored_hmac: str | None,
+    *,
+    key: bytes | None = None,
+) -> str:
+    """Verify packet HMAC against external key; raise ValueError on tamper or missing expected MAC."""
+    signing_key = key if key is not None else resolve_packet_signing_key()
+    if stored_hmac:
+        if signing_key is None:
+            return "unverified_missing_key"
+        expected = compute_packet_hmac(run_id, digest, signing_key)
+        if not hmac.compare_digest(stored_hmac, expected):
+            raise ValueError("Packet integrity verification failed: HMAC signature mismatch.")
+        return "verified_hmac_sha256"
+    if signing_key is not None:
+        raise ValueError("Packet integrity verification failed: expected HMAC signature is missing.")
+    return "digest_only_unkeyed"
 
 
 def make_review_packet(run_id: UUID, state: dict) -> dict:
@@ -386,29 +451,38 @@ class PostgresCaseRepository:
         """Read a frozen packet or confirm the exact version seen by the authorized reviewer."""
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
             row = conn.execute(
-                "SELECT id, case_id, review_packet FROM analysis_runs WHERE thread_id=%s AND status='completed' FOR UPDATE",
+                "SELECT id, case_id, review_packet, packet_hmac FROM analysis_runs WHERE thread_id=%s AND status='completed' FOR UPDATE",
                 (thread_id,),
             ).fetchone()
             if not row or not row[2]:
                 raise ValueError("No versioned report is available for this thread.")
-            run_id, case_id, packet = row
+            run_id, case_id, packet, stored_hmac = row
             fingerprint = packet_sha256_digest(packet)
+            sig_status = verify_stored_packet_hmac(run_id, fingerprint, stored_hmac)
             if digest is not None:
                 reviewer = authorized_windows_reviewer()
                 if fingerprint != digest or packet.get("audit_verdict") not in {"warn", "pass"}:
                     raise ValueError("Approval requires the reviewed digest, authorized identity and a completed audit.")
                 conn.execute(
-                    "INSERT INTO report_approvals(run_id, digest, reviewer_sid) VALUES (%s,%s,%s) "
-                    "ON CONFLICT (run_id) DO NOTHING", (run_id, fingerprint, reviewer)
+                    "INSERT INTO report_approvals(run_id, digest, packet_hmac, reviewer_sid) VALUES (%s,%s,%s,%s) "
+                    "ON CONFLICT (run_id) DO NOTHING",
+                    (run_id, fingerprint, stored_hmac, reviewer),
                 )
             approval = conn.execute(
                 "SELECT reviewer_sid, approved_at FROM report_approvals WHERE run_id=%s AND digest=%s",
-                (run_id, fingerprint)
+                (run_id, fingerprint),
             ).fetchone()
-            return {**packet, "thread_id": thread_id, "run_id": str(run_id), "case_id": str(case_id),
-                    "digest": fingerprint, "release_status": "approved" if approval else "draft",
-                    "approved_by": approval[0] if approval else None,
-                    "approved_at": approval[1].isoformat() if approval else None}
+            return {
+                **packet,
+                "thread_id": thread_id,
+                "run_id": str(run_id),
+                "case_id": str(case_id),
+                "digest": fingerprint,
+                "signature_status": sig_status,
+                "release_status": "approved" if approval else "draft",
+                "approved_by": approval[0] if approval else None,
+                "approved_at": approval[1].isoformat() if approval else None,
+            }
 
     def sync_decisions(self, run_id: UUID, state: dict) -> None:
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
@@ -581,9 +655,15 @@ class PostgresCaseRepository:
 
                 if status == "completed" and state.get("explanation"):
                     packet = make_review_packet(run_id, state) if state.get("integrity_version") == 2 else None
+                    signing_key = resolve_packet_signing_key() if packet is not None else None
+                    packet_sig = (
+                        compute_packet_hmac(run_id, packet_sha256_digest(packet), signing_key)
+                        if packet is not None and signing_key is not None
+                        else None
+                    )
                     cur.execute(
-                        "UPDATE analysis_runs SET review_packet=%s::jsonb WHERE id=%s",
-                        (_to_jsonb(packet) if packet else None, run_id),
+                        "UPDATE analysis_runs SET review_packet=%s::jsonb, packet_hmac=%s WHERE id=%s",
+                        (_to_jsonb(packet) if packet else None, packet_sig, run_id),
                     )
 
                 if isinstance(val, dict) and val.get("ev_low") is not None:

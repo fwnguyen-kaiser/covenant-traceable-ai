@@ -6,11 +6,11 @@
 
 ## Docker Compose Services (`docker-compose.yml`)
 
-| Service | Container | Port | Purpose |
-| :--- | :--- | :--- | :--- |
-| `postgres` | `covenant-postgres` (`pgvector/pgvector:pg16`) | `5432` | Primary domain DB (`covenant_ai`), mounts `db/init.sql` on first init |
-| `adminer` | `covenant-adminer` | `8080` | Optional browser SQL inspector |
-| `redis` | `covenant-redis` (`post-mvp` profile) | `6379` | Reserved post-MVP service (unused by current workflow code) |
+| Service | Container | Binding | Profile | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `postgres` | `covenant-postgres` (`pgvector/pgvector:pg16`) | `127.0.0.1:5432` | default | Primary domain DB (`covenant_ai`), requires `POSTGRES_PASSWORD` in `.env` |
+| `adminer` | `covenant-adminer` | `127.0.0.1:8080` | `debug-db` | Opt-in local SQL inspector (`docker compose --profile debug-db up -d adminer`) |
+| `redis` | `covenant-redis` (`post-mvp` profile) | `127.0.0.1:6379` | `post-mvp` | Reserved password-protected (`REDIS_PASSWORD`) post-MVP service |
 
 Because `db/init.sql` only executes on brand-new Docker volumes, run `ensure_domain_schema()` whenever pulling schema upgrades onto an existing volume.
 
@@ -26,10 +26,16 @@ Push-Location ai
 # Roll back active DB baseline explicitly to historical v2 rules
 .\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --method-version cover-gaap-v2 --offline
 
-# Re-seed isolated test database cleanly
-.\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --db-url "postgresql://covenant_user:covenant_secure_pass_2026@localhost:5432/covenant_ai_test" --method-version cover-gaap-v3 --offline
+# Re-seed isolated test database cleanly using a placeholder/env test password
+.\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --db-url "postgresql://covenant_test_user:<your-test-db-password>@localhost:5432/covenant_ai_test" --method-version cover-gaap-v3 --offline
 Pop-Location
 ```
+
+## Security Controls & Isolation
+
+- **External Packet Signing (`COVENANT_PACKET_SIGNING_KEY`):** Canonical SHA-256 digests alone detect stale UI snapshots or accidental corruption, **not** malicious direct database writes. Configure an external `COVENANT_PACKET_SIGNING_KEY` outside PostgreSQL to compute `packet_hmac` signatures on frozen `analysis_runs` / `report_approvals` and HMAC-chained `report_review_events`.
+- **Database Role Isolation for Tests:** Provision a dedicated PostgreSQL test role (e.g. `covenant_test_user`) owning only `covenant_ai_test` (with zero privileges on `covenant_ai`) and export `COVENANT_TEST_DATABASE_URL` in `.env` or test shell sessions. `assert_test_db_url()` blocks running web/E2E tests against non-`*_test` databases.
+- **Vulnerability Auditing (`pip-audit`):** `ai/requirements.txt` and `web/requirements.txt` pin exact dependency versions. Run `pip-audit -r ai/requirements.txt -r web/requirements.txt` after installing dependencies to screen for published CVEs.
 
 ### Verified Offline Cache Coverage (`seed_db --offline`)
 

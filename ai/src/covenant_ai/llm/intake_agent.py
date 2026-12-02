@@ -38,6 +38,13 @@ def _normalize_for_match(text: str) -> str:
     return re.sub(r"\s+", " ", nfc).strip().strip("'").lower()
 
 
+def _sanitize_untrusted_llm_text(value: str, *, max_len: int = 2000) -> str:
+    """Strip control characters and neutralize template placeholder tokens in free-text LLM fields."""
+    cleaned = "".join(ch for ch in value if ch in "\n\t" or ord(ch) >= 32)
+    cleaned = cleaned.replace("{{", "{ {").replace("}}", "} }")
+    return cleaned.strip()[:max_len]
+
+
 def verify_quote_in_source(quote: str | None, raw_input: str) -> bool:
     """Return True iff quote is a non-empty substring of raw_input after whitespace normalization."""
     if not quote or not raw_input:
@@ -293,7 +300,7 @@ def finalize_intake_extraction(
                     f"User explicit override for {key!r}={overrides[key]!r} superseded LLM value {val!r}."
                 )
             return
-        merged[key] = val
+        merged[key] = _sanitize_untrusted_llm_text(val) if isinstance(val, str) else val
         if track_provenance:
             llm_inferred_targets.add(key)
 
@@ -357,11 +364,11 @@ def finalize_intake_extraction(
             set_amount(key, str(merged[key]))
     set_if_present("credit_rating", resp.credit_rating)
     if resp.products_services and "products_services" not in overrides:
-        merged["products_services"] = list(resp.products_services)
+        merged["products_services"] = [_sanitize_untrusted_llm_text(str(x), max_len=200) for x in resp.products_services]
     if resp.end_markets and "end_markets" not in overrides:
-        merged["end_markets"] = list(resp.end_markets)
+        merged["end_markets"] = [_sanitize_untrusted_llm_text(str(x), max_len=200) for x in resp.end_markets]
     if resp.distribution_channels and "distribution_channels" not in overrides:
-        merged["distribution_channels"] = list(resp.distribution_channels)
+        merged["distribution_channels"] = [_sanitize_untrusted_llm_text(str(x), max_len=200) for x in resp.distribution_channels]
 
     # Validate sub_industry and customer_type strictly against domain constraints
     ind_str = str(overrides.get("industry") or merged.get("industry") or "")
@@ -487,7 +494,7 @@ def finalize_intake_extraction(
             adj_items.append(
                 {
                     "category": item.category.value,
-                    "description": item.description,
+                    "description": _sanitize_untrusted_llm_text(item.description, max_len=300),
                     "amount": str(Decimal(item.amount_usd)),
                     "source_note": "LLM-extracted adjustment",
                     "confidence": item.confidence,
@@ -503,7 +510,8 @@ def finalize_intake_extraction(
         merged["inconsistencies"] = inconsistencies
 
     # Determine whether clarification is required (Non-USD, missing required, missing explicit period, sanity)
-    clarify_reasons: list[str] = [*resp.clarify_questions, *evidence_questions]
+    safe_clarify_qs = [_sanitize_untrusted_llm_text(str(q), max_len=500) for q in resp.clarify_questions]
+    clarify_reasons: list[str] = [*safe_clarify_qs, *evidence_questions]
     has_usd_core = all(key in numeric_quotes or key in overrides for key in ("revenue", "ebitda"))
     if last_foreign >= 0 and not has_usd_core:
         non_usd: str | None = currency
