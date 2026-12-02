@@ -1,0 +1,89 @@
+{
+  "version": "1.0",
+  "banned_certainty": [
+    "definitely",
+    "certainly",
+    "undoubtedly",
+    "guaranteed",
+    "guaranteed to trade",
+    "unquestionably",
+    "100% certain"
+  ],
+  "banned_advisory": [
+    "strong buy",
+    "buy recommendation",
+    "sell recommendation",
+    "recommend buying",
+    "recommend selling",
+    "should buy",
+    "should sell",
+    "must buy",
+    "must sell"
+  ],
+  "banned_discount_patterns": [
+    {
+      "pattern": "\\b20%\\s*(?:private|liquidity|marketability|size)\\s*discount",
+      "message": "Improperly implies an unapplied 20% private-company discount."
+    },
+    {
+      "pattern": "\\b(?:applied|including)\\s+a?\\s*(?:liquidity|marketability)\\s+discount",
+      "message": "Improperly claims a private-company liquidity discount was applied."
+    }
+  ],
+  "banned_unverified_concepts": [
+    "dividend yield",
+    "dividend yields",
+    "discounted cash flow",
+    "weighted average cost of capital"
+  ],
+  "number_words": [
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "hundred",
+    "thousand",
+    "million",
+    "billion"
+  ],
+  "allowed_number_word_phrases": [
+    "trailing twelve months",
+    "trailing twelve",
+    "five-tier",
+    "five tier",
+    "double counting",
+    "double-counting"
+  ],
+  "technical_numeric_allowlist": [
+    "P25",
+    "P75",
+    "Tier-1",
+    "Tier-2",
+    "1.5xIQR",
+    "10-K/A",
+    "10-K",
+    "10-Q/A",
+    "10-Q",
+    "8-K",
+    "ASC\\s*842",
+    "Item\\s*1",
+    "EV/EBITDA",
+    "EV/Sales",
+    "3PL",
+    "B2B",
+    "B2C",
+    "Q[1-4]",
+    "Fortune\\s*500"
+  ]
+}

@@ -146,3 +146,5 @@ class AuditFinding(BaseModel):
     rule: str
     severity: Literal["info", "warn", "fail"]
     message: str
+    section_id: str | None = None
+    claim_index: int | None = None
