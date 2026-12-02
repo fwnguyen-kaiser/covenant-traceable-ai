@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from covenant_ai.domain.valuation import enterprise_value
 
 if TYPE_CHECKING:
+    from covenant_ai.domain.models import CompanyProfile, PeerFinancials
     from covenant_ai.graph.state import ValuationState
 
 FACT_PATTERN = re.compile(r"\{\{fact:([a-zA-Z0-9_]+)\}\}")
@@ -23,6 +25,19 @@ _RISK_DESCRIPTIONS: dict[str, str] = {
     "excluded_or_failed_peers": "One or more candidate peers were excluded or failed data quality checks",
     "data_inconsistencies": "Process or intake data inconsistencies recorded in audit trail",
 }
+
+RISK_TOPIC_TO_CODE: dict[str, str] = {
+    "equity_inputs_missing": "R01",
+    "customer_concentration": "R02",
+    "high_leverage_distressed": "R03",
+    "lmm_size_spread": "R04",
+    "equity_method_exposure": "R05",
+    "nci_material": "R06",
+    "small_peer_count": "R07",
+    "excluded_or_failed_peers": "R08",
+    "data_inconsistencies": "R09",
+}
+CODE_TO_RISK_TOPIC: dict[str, str] = {code: topic for topic, code in RISK_TOPIC_TO_CODE.items()}
 
 
 def fmt_usd(val: Decimal | str | float | int | None) -> str:
@@ -59,9 +74,24 @@ def _median_decimal(values: list[Decimal]) -> Decimal | None:
     return (s[mid - 1] + s[mid]) / Decimal(2)
 
 
+def _sanitize_xml_attr(value: str) -> str:
+    return (
+        str(value)
+        .replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _sanitize_context_text(value: str) -> str:
+    cleaned = "".join(ch for ch in str(value) if ch in "\n\t" or ord(ch) >= 32)
+    return cleaned.replace("{{", "{ {").replace("}}", "} }").strip()
+
+
 @dataclass(frozen=True)
 class LockedFactPack:
-    """Immutable deterministic ground truth referenced via {{fact:<key>}} tokens."""
+    """Immutable deterministic ground truth referenced via {{fact:<key>}} tokens and [Rxx] risk codes."""
 
     facts: dict[str, str]
     descriptions: dict[str, str]
@@ -70,6 +100,25 @@ class LockedFactPack:
     peer_tickers: tuple[str, ...] = ()
     inconsistencies: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
+    screening_context: tuple[str, ...] = ()
+    qualitative_context: dict[str, str] = field(default_factory=dict)
+
+    def risk_code_map(self) -> dict[str, str]:
+        """Return ordered {Rxx: topic} mapping for active required risk topics."""
+        out: dict[str, str] = {}
+        for idx, topic in enumerate(self.required_risk_topics, start=1):
+            code = RISK_TOPIC_TO_CODE.get(topic, f"R{idx:02d}")
+            out[code] = topic
+        return out
+
+    def filter_fact_keys(self, allowed_prefixes: Sequence[str] | None = None) -> list[str]:
+        """Return ordered fact keys optionally scoped to a section's allowed prefixes."""
+        if not allowed_prefixes:
+            return list(self.facts.keys())
+        return [
+            k for k in self.facts
+            if any(k == p or k.startswith(p) for p in allowed_prefixes)
+        ]
 
     def to_prompt_catalog(self) -> str:
         """Render allowed {{fact:key}} tokens and verified descriptions for prompts."""
@@ -80,7 +129,8 @@ class LockedFactPack:
         if self.required_risk_topics:
             lines.append("\nMANDATORY RISKS / CAVEATS TO ADDRESS:")
             for r in self.required_risk_topics:
-                lines.append(f"- {_RISK_DESCRIPTIONS.get(r, r)}")
+                code = RISK_TOPIC_TO_CODE.get(r, "R00")
+                lines.append(f"- [{code}] {r}: {_RISK_DESCRIPTIONS.get(r, r)}")
         if self.inconsistencies:
             lines.append("\nDATA INCONSISTENCIES TO DISCLOSE TRANSPARENTLY:")
             for inc in self.inconsistencies:
@@ -91,13 +141,76 @@ class LockedFactPack:
                 lines.append(f"- {lim}")
         return "\n".join(lines)
 
+    def to_xml_context(
+        self,
+        *,
+        allowed_prefixes: Sequence[str] | None = None,
+        include_risks: bool = True,
+        include_screening: bool = True,
+        include_qualitative: bool = True,
+    ) -> str:
+        """Serialize locked facts and risks into Anthropic-style XML data blocks."""
+        lines = ["<facts>"]
+        for key in self.filter_fact_keys(allowed_prefixes):
+            val = _sanitize_xml_attr(self.facts[key])
+            desc = _sanitize_xml_attr(self.descriptions.get(key, key))
+            lines.append(f'  <fact token="{{{{fact:{key}}}}}" description="{desc}">{val}</fact>')
+        lines.append("</facts>")
 
-def build_fact_pack(state: ValuationState) -> LockedFactPack:
-    """Compute all primary & derived comparison facts strictly using Python Decimal."""
-    val = state.get("valuation") or {}
-    profile = state.get("company_profile")
-    schedule = state.get("adjustment_schedule") or (profile.adjustment_schedule if profile else None)
-    period = str(state.get("target_period") or (profile.ebitda_period if profile else "FY"))
+        if include_risks and self.required_risk_topics:
+            lines.append("\n<risks>")
+            for r in self.required_risk_topics:
+                code = RISK_TOPIC_TO_CODE.get(r, "R00")
+                lines.append(
+                    f'  <risk code="[{code}]" topic="{_sanitize_xml_attr(r)}">'
+                    f'{_sanitize_xml_attr(_RISK_DESCRIPTIONS.get(r, r))}</risk>'
+                )
+            lines.append("</risks>")
+
+        if include_risks and self.inconsistencies:
+            lines.append("\n<inconsistencies>")
+            for idx, inc in enumerate(self.inconsistencies, start=1):
+                lines.append(f'  <note id="[I{idx:02d}]">{_sanitize_xml_attr(_sanitize_context_text(inc))}</note>')
+            lines.append("</inconsistencies>")
+
+        if include_risks and self.limitations:
+            lines.append("\n<limitations>")
+            for idx, lim in enumerate(self.limitations, start=1):
+                lines.append(f'  <limitation id="L{idx:02d}">{_sanitize_xml_attr(_sanitize_context_text(lim))}</limitation>')
+            lines.append("</limitations>")
+
+        if include_screening and self.screening_context:
+            lines.append("\n<peer_screening>")
+            for row in self.screening_context:
+                lines.append(f"  <peer>{_sanitize_xml_attr(_sanitize_context_text(row))}</peer>")
+            lines.append("</peer_screening>")
+
+        if include_qualitative and self.qualitative_context:
+            lines.append("\n<untrusted_target_context>")
+            for k, v in self.qualitative_context.items():
+                lines.append(f"  <field name=\"{_sanitize_xml_attr(k)}\">{_sanitize_xml_attr(_sanitize_context_text(v))}</field>")
+            lines.append("</untrusted_target_context>")
+
+        return "\n".join(lines)
+
+
+def build_fact_pack_from_domain(
+    *,
+    valuation: dict[str, Any] | None,
+    company_profile: CompanyProfile | None,
+    target_ebitda: Decimal | str | None = None,
+    target_period: str | None = None,
+    industry_enum: str | None = None,
+    peer_financials: Sequence[PeerFinancials] = (),
+    peer_screening_results: Sequence[dict[str, Any]] = (),
+    failed_peers: dict[str, str] | None = None,
+    inconsistencies: Iterable[str] = (),
+) -> LockedFactPack:
+    """Pure domain constructor building LockedFactPack without touching ValuationState."""
+    val = valuation or {}
+    profile = company_profile
+    schedule = profile.adjustment_schedule if profile else None
+    period = str(target_period or (profile.ebitda_period if profile else "FY"))
     period_label = period
     if profile is not None:
         if period == "FY" and profile.target_fiscal_year is not None:
@@ -116,15 +229,15 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
             nums[key] = num
 
     company_name = profile.company_name if profile and profile.company_name else "Target Company"
-    industry_label = state.get("industry_enum") or (profile.industry if profile else "unspecified")
+    industry_label = industry_enum or (profile.industry if profile else "unspecified")
     put("target_company_name", company_name, "Legal or trading name of target company")
     put("target_industry", str(industry_label), "Confirmed industry classification")
     put("target_period_basis", period, "Period basis (FY or LTM)")
     put("target_period_label", period_label, "Full target period label including year/date when supplied")
 
-    target_ebitda = state.get("target_ebitda") or (profile.ebitda if profile else None)
-    if target_ebitda is not None:
-        eb_d = Decimal(str(target_ebitda))
+    resolved_ebitda = target_ebitda if target_ebitda is not None else (profile.ebitda if profile else None)
+    if resolved_ebitda is not None:
+        eb_d = Decimal(str(resolved_ebitda))
         put("target_normalized_ebitda", fmt_usd(eb_d), "Target normalized EBITDA (USD)", eb_d)
 
     if schedule is not None:
@@ -137,8 +250,8 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
     target_rev: Decimal | None = profile.revenue if profile else None
     if target_rev is not None and target_rev > 0:
         put("target_revenue", fmt_usd(target_rev), "Target revenue (USD)", target_rev)
-        if target_ebitda is not None:
-            t_margin = (Decimal(str(target_ebitda)) / target_rev) * Decimal(100)
+        if resolved_ebitda is not None:
+            t_margin = (Decimal(str(resolved_ebitda)) / target_rev) * Decimal(100)
             put("target_ebitda_margin_pct", fmt_pct(t_margin), "Target normalized EBITDA margin %", t_margin)
 
     if profile is not None:
@@ -156,7 +269,6 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
                 cx_pct = (profile.capex / target_rev) * Decimal(100)
                 put("target_capex_to_revenue_pct", fmt_pct(cx_pct), "Target CapEx as % of revenue", cx_pct)
 
-    # Core EV & Equity bridge facts (distinguish median-based from arithmetic midpoint)
     for field_name, fact_key, desc in (
         ("ev_low", "implied_ev_low", "Implied EV at 25th percentile EV/EBITDA"),
         ("ev_mid", "implied_ev_mid", "Median-based EV at peer median EV/EBITDA"),
@@ -173,7 +285,6 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
             dv = Decimal(str(raw_v))
             put(fact_key, fmt_usd(dv), desc, dv)
 
-    # Sensitivity excluding Tukey statistical outliers
     sens_excl = (val.get("sensitivity") or {}).get("excluding_statistical_outliers") or {}
     if sens_excl.get("computable"):
         if sens_excl.get("ev_ebitda_median") is not None:
@@ -183,7 +294,6 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
             sev = Decimal(str(sens_excl["ev_mid"]))
             put("sensitivity_ev_mid", fmt_usd(sev), "Median-based EV excluding Tukey statistical outliers", sev)
 
-    # Peer multiples & stats
     peer_stats = val.get("peer_stats") or {}
     eb_stats = peer_stats.get("ev_ebitda") or {}
     for stat_name in ("min", "p25", "median", "mean", "p75", "max"):
@@ -218,8 +328,8 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
     multiples = val.get("multiples_used") or {}
     sales_multiples = val.get("sales_multiples_used") or {}
     put("valid_peer_count", str(len(multiples)), "Count of valid comparable peers included", Decimal(len(multiples)))
-    failed_peers = state.get("failed_peers") or {}
-    put("failed_peer_count", str(len(failed_peers)), "Count of excluded/failed peers", Decimal(len(failed_peers)))
+    failed_map = failed_peers or {}
+    put("failed_peer_count", str(len(failed_map)), "Count of excluded/failed peers", Decimal(len(failed_map)))
 
     for ticker, mult in multiples.items():
         dm = Decimal(str(mult))
@@ -228,8 +338,7 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
             dsm = Decimal(str(sales_multiples[ticker]))
             put(f"peer_{ticker}_ev_sales", fmt_multiple(dsm), f"{ticker} EV/Sales multiple", dsm)
 
-    # Derived Peer Margin & LMM Scale facts (no LLM arithmetic!)
-    peers = [p for p in (state.get("peer_financials") or []) if p.ticker in multiples]
+    peers = [p for p in peer_financials if p.ticker in multiples]
     peer_margins: list[Decimal] = []
     peer_evs: list[Decimal] = []
     for p in peers:
@@ -259,7 +368,7 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
             put("lmm_size_ratio_pct", fmt_pct(ratio_pct), "Target implied midpoint EV as % of smallest public peer EV", ratio_pct)
 
     screening_rows = [
-        r for r in (state.get("peer_screening_results") or [])
+        r for r in peer_screening_results
         if r.get("ticker") in multiples
     ]
     if screening_rows:
@@ -269,12 +378,32 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
             ts = Decimal(str(top_row["total_score"]))
             put("top_ranked_peer_score", f"{ts:.2f}", "Composite similarity score of top-ranked peer (0-1 scale)", ts)
 
-    # Mandatory risk & inconsistency catalog (never hide errors!)
+    screening_context = tuple(
+        f"{r.get('ticker')} (Rank #{r.get('rank_order')}, Tier {r.get('ev_tier')}, "
+        f"Score {r.get('total_score')}): {r.get('rationale')}"
+        for r in screening_rows
+    )
+    qual_ctx: dict[str, str] = {}
+    if profile is not None:
+        if not profile.revenue_model_verified:
+            revenue_model_label = "Unspecified (unverified)"
+        else:
+            revenue_model_label = (
+                profile.revenue_model_type.value
+                if profile.revenue_model_type
+                else (profile.revenue_model or "Unspecified")
+            )
+        qual_ctx = {
+            "Business Description": profile.business_description or "Not provided",
+            "Revenue Model": revenue_model_label,
+            "Geography": profile.geography,
+        }
+
     limitations = tuple(str(x) for x in (val.get("limitations") or []))
-    inconsistencies: list[str] = list(state.get("inconsistencies") or [])
+    inc_list = list(inconsistencies)
     if profile and profile.inconsistencies:
-        inconsistencies.extend(profile.inconsistencies)
-    dedup_inc = tuple(dict.fromkeys(inconsistencies))
+        inc_list.extend(profile.inconsistencies)
+    dedup_inc = tuple(dict.fromkeys(inc_list))
 
     required_risks: list[str] = []
     if profile and profile.customer_concentration_pct is not None and profile.customer_concentration_pct >= Decimal("25"):
@@ -289,7 +418,7 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
         required_risks.append("lmm_size_spread")
     if len(multiples) < 5:
         required_risks.append("small_peer_count")
-    if failed_peers:
+    if failed_map:
         required_risks.append("excluded_or_failed_peers")
     if dedup_inc:
         required_risks.append("data_inconsistencies")
@@ -302,6 +431,27 @@ def build_fact_pack(state: ValuationState) -> LockedFactPack:
         peer_tickers=tuple(multiples.keys()),
         inconsistencies=dedup_inc,
         limitations=limitations,
+        screening_context=screening_context,
+        qualitative_context=qual_ctx,
+    )
+
+
+def build_fact_pack(state: ValuationState) -> LockedFactPack:
+    """Build LockedFactPack cleanly from ValuationState domain inputs."""
+    profile = state.get("company_profile")
+    schedule = state.get("adjustment_schedule")
+    if profile is not None and schedule is not None and profile.adjustment_schedule is None:
+        profile = profile.model_copy(update={"adjustment_schedule": schedule})
+    return build_fact_pack_from_domain(
+        valuation=state.get("valuation") or {},
+        company_profile=profile,
+        target_ebitda=state.get("target_ebitda"),
+        target_period=state.get("target_period"),
+        industry_enum=state.get("industry_enum"),
+        peer_financials=state.get("peer_financials") or (),
+        peer_screening_results=state.get("peer_screening_results") or (),
+        failed_peers=state.get("failed_peers") or {},
+        inconsistencies=state.get("inconsistencies") or (),
     )
 
 

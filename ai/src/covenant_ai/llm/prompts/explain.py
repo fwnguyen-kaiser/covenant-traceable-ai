@@ -43,29 +43,35 @@ EXPLAIN_TASK_INSTRUCTIONS = "\n".join([
 
 def build_explain_user_prompt(
     fact_pack: LockedFactPack,
-    state: ValuationState | dict[str, Any],
+    state: ValuationState | dict[str, Any] | None = None,
     *,
     prior_findings: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build hybrid narrative prompt placing static task instructions before deal context."""
     peer_lines = ["PEER SCREENING CONTEXT:"]
-    screening = [
-        r for r in (state.get("peer_screening_results") or [])
-        if r.get("ticker") in set(fact_pack.peer_tickers)
-    ]
-    if screening:
-        for r in screening:
-            peer_lines.append(
-                f"- {r.get('ticker')} (Rank #{r.get('rank_order')}, Tier {r.get('ev_tier')}, "
-                f"Score {r.get('total_score')}): {r.get('rationale')}"
-            )
+    if fact_pack.screening_context:
+        peer_lines.extend(f"- {_sanitize_prompt_data(row)}" for row in fact_pack.screening_context)
+    elif state:
+        screening = [
+            r for r in (state.get("peer_screening_results") or [])
+            if r.get("ticker") in set(fact_pack.peer_tickers)
+        ]
+        if screening:
+            for r in screening:
+                peer_lines.append(
+                    f"- {r.get('ticker')} (Rank #{r.get('rank_order')}, Tier {r.get('ev_tier')}, "
+                    f"Score {r.get('total_score')}): {r.get('rationale')}"
+                )
+        else:
+            peer_lines.append("- Screening metadata unavailable; benchmark based strictly on valid comparable multiples.")
     else:
         peer_lines.append("- Screening metadata unavailable; benchmark based strictly on valid comparable multiples.")
 
     variable_blocks: list[str] = [fact_pack.to_prompt_catalog(), "\n".join(peer_lines)]
 
-    profile = state.get("company_profile")
-    if profile is not None:
+    qual_ctx = dict(fact_pack.qualitative_context)
+    if not qual_ctx and state and state.get("company_profile") is not None:
+        profile = state["company_profile"]
         if not profile.revenue_model_verified:
             revenue_model_label = "Unspecified (unverified)"
         else:
@@ -74,13 +80,20 @@ def build_explain_user_prompt(
                 if profile.revenue_model_type
                 else (profile.revenue_model or "Unspecified")
             )
+        qual_ctx = {
+            "Business Description": profile.business_description or "Not provided",
+            "Revenue Model": revenue_model_label,
+            "Geography": profile.geography,
+        }
+    if qual_ctx:
         variable_blocks.append(
             "\n".join([
                 "TARGET QUALITATIVE CONTEXT:",
                 "<untrusted_target_context>",
-                f"- Business Description: {_sanitize_prompt_data(profile.business_description or 'Not provided')}",
-                f"- Revenue Model: {revenue_model_label}",
-                f"- Geography: {_sanitize_prompt_data(profile.geography)}",
+                *(
+                    f"- {k}: {_sanitize_prompt_data(v)}" if k != "Revenue Model" else f"- {k}: {v}"
+                    for k, v in qual_ctx.items()
+                ),
                 "</untrusted_target_context>",
             ])
         )

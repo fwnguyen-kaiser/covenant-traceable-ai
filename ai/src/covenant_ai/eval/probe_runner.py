@@ -14,6 +14,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from covenant_ai.domain.models import AuditVerdict
+from covenant_ai.graph.checkpointer import build_checkpointer_serde
 from covenant_ai.graph.workflow import create_valuation_graph
 from covenant_ai.llm.client import LLMClient, require_local_client
 from covenant_ai.llm.fake import FakeLLMClient
@@ -229,7 +230,11 @@ def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) ->
     require_local_client(raw_llm)
     active_llm = _TelemetryLLMProxy(raw_llm)
     provider = _build_fixture_provider(spec.peer_tickers)
-    app = create_valuation_graph(provider, checkpointer=MemorySaver(), llm_client=active_llm)
+    app = create_valuation_graph(
+        provider,
+        checkpointer=MemorySaver(serde=build_checkpointer_serde()),
+        llm_client=active_llm,
+    )
     cfg = {"configurable": {"thread_id": f"eval-{spec.case_id}"}}
 
     try:
