@@ -14,6 +14,7 @@ from covenant_ai.domain.intake_questions import Stage, missing_required
 from covenant_ai.domain.models import (
     FieldInference,
     InferenceSource,
+    RevenueModel,
 )
 from covenant_ai.llm.client import LLMClient, require_local_client
 from covenant_ai.llm.prompts import INTAKE_SYSTEM_PROMPT, build_intake_user_prompt
@@ -28,6 +29,24 @@ REQUIRED_INTAKE_IDS = (
     "ebitda",
     "ebitda_period",
 )
+
+_OPTIONAL_FIELD_ASK_RE = re.compile(
+    r"\b(?:total[- _]?debt|debt|cash|balance sheet|"
+    r"revenue[- _]?model|customer[- _]?type|sub[- _]?industr(?:y|ies)|"
+    r"customer[- _]?concentration|capex|capital[- _]?expenditure|revenue[- _]?growth|credit[- _]?rating)\b",
+    re.I,
+)
+_CORE_BLOCKER_ASK_RE = re.compile(
+    r"\b(?:currency|usd|eur|vnd|gbp|cad|dkk|aud|dollar|ebitda|ebitda_period|period|ltm|fy|fiscal year|"
+    r"adjustment|add[- ]?back|excess|shortfall|salary|rent|conflict|inconsistent|mismatch|"
+    r"company[- _]?name|business[- _]?description|geography|unlabeled)\b",
+    re.I,
+)
+
+
+def _is_optional_field_chatter(question: str) -> bool:
+    """Return True when LLM clarify_question asks solely for optional fields without core blockers."""
+    return bool(_OPTIONAL_FIELD_ASK_RE.search(question)) and not bool(_CORE_BLOCKER_ASK_RE.search(question))
 
 
 def _normalize_for_match(text: str) -> str:
@@ -346,8 +365,11 @@ def finalize_intake_extraction(
         else:
             merged.pop(key, None)
             evidence_questions.append(question)
-    if resp.revenue_model is not None:
+    if resp.revenue_model is not None and resp.revenue_model != RevenueModel.UNKNOWN:
         set_if_present("revenue_model", resp.revenue_model.value, track_provenance=True)
+    elif resp.revenue_model == RevenueModel.UNKNOWN:
+        merged.pop("revenue_model", None)
+        provenance.pop("revenue_model", None)
     set_if_present("revenue_model_note", resp.revenue_model_note)
     if resp.customer_concentration_pct is not None:
         set_amount("customer_concentration_pct", resp.customer_concentration_pct)
@@ -510,7 +532,12 @@ def finalize_intake_extraction(
         merged["inconsistencies"] = inconsistencies
 
     # Determine whether clarification is required (Non-USD, missing required, missing explicit period, sanity)
-    safe_clarify_qs = [_sanitize_untrusted_llm_text(str(q), max_len=500) for q in resp.clarify_questions]
+    safe_clarify_qs = [
+        cleaned
+        for q in resp.clarify_questions
+        if (cleaned := _sanitize_untrusted_llm_text(str(q), max_len=500))
+        and not _is_optional_field_chatter(cleaned)
+    ]
     clarify_reasons: list[str] = [*safe_clarify_qs, *evidence_questions]
     has_usd_core = all(key in numeric_quotes or key in overrides for key in ("revenue", "ebitda"))
     if last_foreign >= 0 and not has_usd_core:

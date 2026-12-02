@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 # Domain notations allowed without triggering raw-number alarms.
 ALLOWED_TECHNICAL_NUMERIC_TOKENS = re.compile(
-    r"\b(?:P25|P75|Tier-[12]|10-K(?:/A)?|10-Q(?:/A)?|8-K|ASC\s*842|Item\s*1|EV/EBITDA|EV/Sales|3PL|B2B|B2C|Q[1-4]|Fortune\s*500)\b",
+    r"(?:\[(?:R|I|L)\d{2}\]|\b(?:P25|P75|Tier-[12]|1\.5xIQR|10-K(?:/A)?|10-Q(?:/A)?|8-K|ASC\s*842|Item\s*1|EV/EBITDA|EV/Sales|3PL|B2B|B2C|Q[1-4]|Fortune\s*500)\b)",
     re.IGNORECASE,
 )
 ALLOWED_LIST_INDEX_PREFIX = re.compile(r"^###\s*0\.", re.MULTILINE)

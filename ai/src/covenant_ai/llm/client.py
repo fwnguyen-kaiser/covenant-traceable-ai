@@ -18,7 +18,13 @@ from pydantic import BaseModel, Field
 
 T = TypeVar("T", bound=BaseModel)
 
-WRITER_TASKS: frozenset[str] = frozenset({"explain_narrative", "narrative"})
+WRITER_TASKS: frozenset[str] = frozenset({
+    "explain_narrative",
+    "narrative",
+    "section_valuation_positioning",
+    "section_peer_and_operational_takeaways",
+    "section_key_risks_and_caveats",
+})
 
 
 class LLMWorkload(StrEnum):

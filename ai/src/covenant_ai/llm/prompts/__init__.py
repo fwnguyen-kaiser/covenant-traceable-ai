@@ -18,6 +18,8 @@ from covenant_ai.llm.prompts.explain import (
     EXPLAIN_TASK_INSTRUCTIONS,
     PROMPT_VERSION_EXPLAIN,
     build_explain_user_prompt,
+    build_section_system_prompt,
+    build_section_user_prompt,
 )
 from covenant_ai.llm.prompts.intake import (
     INTAKE_SYSTEM_PROMPT,
@@ -45,6 +47,8 @@ __all__ = [
     "build_audit_user_prompt",
     "build_cache_ready_prompt",
     "build_explain_user_prompt",
+    "build_section_system_prompt",
+    "build_section_user_prompt",
     "build_intake_taxonomy_catalog",
     "build_intake_user_prompt",
 ]

@@ -12,8 +12,19 @@ from covenant_ai.llm.fact_pack import (
     LockedFactPack,
     build_deterministic_takeaways,
     build_fact_pack,
+    render_fact_placeholders,
 )
-from covenant_ai.llm.narrative_agent import draft_hybrid_narrative
+from covenant_ai.llm.narrative_agent import (
+    _strip_internal_citation_codes,
+    draft_hybrid_narrative,
+    parse_section_templates,
+    uses_legacy_explain_mock,
+)
+from covenant_ai.llm.report_contract import (
+    SECTION_SPEC_BY_ID,
+    build_section_deterministic_fallback,
+    format_section_bullets,
+)
 
 MAX_AUDIT_RETRIES = 2
 
@@ -44,6 +55,34 @@ def _restore_fact_pack(data: dict[str, Any]) -> LockedFactPack:
     )
 
 
+def _build_safe_fallback_narrative(
+    *,
+    fact_pack: LockedFactPack,
+    raw_template: str,
+    findings_dicts: list[dict[str, Any]],
+    llm_client: LLMClient | None,
+) -> str:
+    """Replace only failed sections when valid LLM sections exist; otherwise revert whole Section 0."""
+    if uses_legacy_explain_mock(llm_client):
+        return build_deterministic_takeaways(fact_pack)
+    existing = parse_section_templates(raw_template)
+    failed_ids = {
+        str(f["section_id"])
+        for f in findings_dicts
+        if f.get("section_id") in SECTION_SPEC_BY_ID and f.get("severity") == "fail"
+    }
+    if not existing or not failed_ids or len(failed_ids) >= len(SECTION_SPEC_BY_ID):
+        return build_deterministic_takeaways(fact_pack)
+    patched: dict[str, str] = {}
+    for sec_id in SECTION_SPEC_BY_ID:
+        if sec_id in failed_ids or sec_id not in existing:
+            patched[sec_id] = build_section_deterministic_fallback(sec_id, fact_pack)
+        else:
+            rendered, _ = render_fact_placeholders(existing[sec_id], fact_pack)
+            patched[sec_id] = _strip_internal_citation_codes(rendered)
+    return format_section_bullets(patched)
+
+
 def make_explain_node(
     llm_client: LLMClient | None = None,
     *,
@@ -72,11 +111,27 @@ def make_explain_node(
 
         if requested_mode == ExplainMode.LLM_HYBRID.value and llm_client is not None:
             try:
+                existing_sections = (
+                    parse_section_templates(state.get("narrative_raw") or "")
+                    if prior_findings
+                    else None
+                )
+                failed_section_ids = (
+                    {
+                        str(f["section_id"])
+                        for f in prior_findings
+                        if f.get("section_id") and f.get("severity") == "fail"
+                    }
+                    if prior_findings
+                    else None
+                )
                 narrative_raw, narrative_md, unknown_keys, prompt_ver = draft_hybrid_narrative(
                     llm_client,
                     fact_pack,
                     state=state,
                     prior_findings=prior_findings if prior_findings else None,
+                    failed_section_ids=failed_section_ids or None,
+                    existing_sections=existing_sections or None,
                 )
             except Exception as exc:
                 inconsistencies.append(
@@ -194,16 +249,21 @@ def make_self_audit_node(llm_client: LLMClient | None = None):
                         "trace_steps": _trace("self_audit", "retry", f"Audit FAIL (retry {retry_count + 1}/{MAX_AUDIT_RETRIES})"),
                     }
 
-                # Retries exhausted -> Safe Deterministic Fallback (never expose unverified narrative)
+                # Retries exhausted -> Safe Deterministic Fallback (per-section when partial pass, else full Section 0)
                 fallback_msg = (
                     f"Hybrid LLM narrative failed self-audit after {MAX_AUDIT_RETRIES} retries; "
-                    "reverted to deterministic Executive Summary."
+                    "reverted failed commentary sections to deterministic verified output."
                 )
                 inconsistencies.append(fallback_msg)
                 findings_dicts.append(
                     {"rule": "safe_fallback_triggered", "severity": "warn", "message": fallback_msg}
                 )
-                safe_narrative = build_deterministic_takeaways(fact_pack)
+                safe_narrative = _build_safe_fallback_narrative(
+                    fact_pack=fact_pack,
+                    raw_template=narrative_raw,
+                    findings_dicts=findings_dicts,
+                    llm_client=llm_client,
+                )
                 final_md = _assemble_full_report(
                     state,
                     narrative_md=safe_narrative,
