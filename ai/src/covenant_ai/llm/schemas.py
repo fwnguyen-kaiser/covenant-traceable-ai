@@ -111,6 +111,20 @@ class NarrativeDraft(BaseModel):
         return value.strip()
 
 
+class SectionTextDraft(BaseModel):
+    """Single grounded commentary section structured as verifiable claim bullets/sentences."""
+
+    claims: list[str] = Field(min_length=1, max_length=5)
+
+    @field_validator("claims")
+    @classmethod
+    def require_non_empty_claims(cls, values: list[str]) -> list[str]:
+        cleaned = [v.strip() for v in values if v and v.strip()]
+        if not cleaned:
+            raise ValueError("Section must contain at least one non-empty grounded claim.")
+        return cleaned
+
+
 class SemanticAuditIssue(BaseModel):
     """Single semantic or factual discrepancy identified by the verifier."""
 
@@ -132,3 +146,5 @@ class AuditFinding(BaseModel):
     rule: str
     severity: Literal["info", "warn", "fail"]
     message: str
+    section_id: str | None = None
+    claim_index: int | None = None

@@ -1,6 +1,8 @@
 """Live Google GenAI SDK adapter with workload timeouts, retries, and error classification."""
 from __future__ import annotations
 
+import random
+import re
 import time
 from collections.abc import Sequence
 from typing import Any, TypeVar
@@ -20,6 +22,21 @@ from covenant_ai.llm.client import (
 )
 
 T = TypeVar("T", bound=BaseModel)
+
+
+_RETRY_IN_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def _compute_retry_delay_s(classified: LLMClientError, *, retry_idx: int, base_backoff_s: float) -> float:
+    """Compute bounded retry delay: longer jittered exponential backoff on HTTP 429."""
+    if isinstance(classified, LLMRateLimitError):
+        m = _RETRY_IN_RE.search(str(classified))
+        if m:
+            hinted = min(float(m.group(1)), 45.0)
+            return max(hinted, 0.5)
+        expo = base_backoff_s * (2 ** max(0, retry_idx - 1))
+        return min(expo + random.uniform(0.0, min(0.5, base_backoff_s * 0.25)), 45.0)
+    return min(0.25 * retry_idx, 1.0)
 
 
 def _classify_gemini_error(exc: Exception, *, task_name: str, model_name: str) -> LLMClientError:
@@ -102,11 +119,19 @@ class GeminiClient:
             http_options=types.HttpOptions(timeout=call_timeout_ms),
         )
 
-        attempts = max(1, 1 + max(0, int(self.config.max_retries)))
+        general_attempts = max(1, 1 + max(0, int(self.config.max_retries)))
+        max_attempts = (
+            max(general_attempts, 1 + max(0, int(self.config.rate_limit_max_retries)))
+            if self.config.max_retries > 0
+            else 1
+        )
         response: Any = None
         last_err: Exception | None = None
+        rate_limit_retries = 0
         started = time.perf_counter()
-        for attempt in range(1, attempts + 1):
+        attempt_used = 0
+        for attempt in range(1, max_attempts + 1):
+            attempt_used = attempt
             try:
                 response = self._client.models.generate_content(
                     model=model_name,
@@ -117,9 +142,17 @@ class GeminiClient:
             except Exception as exc:
                 classified = _classify_gemini_error(exc, task_name=task_name, model_name=model_name)
                 last_err = classified
-                if not classified.retryable or attempt >= attempts:
+                allowed = max_attempts if isinstance(classified, LLMRateLimitError) else general_attempts
+                if not classified.retryable or attempt >= allowed:
                     raise classified from exc
-                time.sleep(min(0.25 * attempt, 1.0))
+                if isinstance(classified, LLMRateLimitError):
+                    rate_limit_retries += 1
+                delay_s = _compute_retry_delay_s(
+                    classified,
+                    retry_idx=attempt,
+                    base_backoff_s=float(self.config.rate_limit_backoff_s),
+                )
+                time.sleep(delay_s)
 
         if response is None and last_err is not None:
             raise last_err
@@ -130,6 +163,8 @@ class GeminiClient:
             "model_name": model_name,
             "timeout_ms": call_timeout_ms,
             "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            "attempts": attempt_used,
+            "rate_limit_retries": rate_limit_retries,
         }
 
         parsed = getattr(response, "parsed", None)

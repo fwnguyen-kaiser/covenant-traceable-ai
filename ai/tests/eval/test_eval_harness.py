@@ -109,9 +109,57 @@ def test_eval_suite_runs_all_five_benchmarks_offline_with_zero_fallbacks():
     summary = run_eval_suite()
     assert summary.total_cases == 5
     assert summary.passed_cases == 5
+    assert summary.first_pass_rate_pct == 100.0
+    assert summary.retry_rate_pct == 0.0
     assert summary.audit_clean_rate_pct == 100.0
     assert summary.fallback_rate_pct == 0.0
+    assert summary.total_llm_calls >= 15
     assert all(r.trace_count >= 7 for r in summary.results)
     md = format_eval_markdown(summary)
     assert "5 / 5" in md
     assert "northline_flow" in md
+    assert "First-Pass Clean Rate" in md
+
+
+def test_gemini_429_exponential_backoff_and_live_probe_synthetic_guards(monkeypatch, tmp_path):
+    from covenant_ai.eval import live_probe
+    from covenant_ai.llm import gemini as gemini_mod
+
+    slept: list[float] = []
+    monkeypatch.setattr(gemini_mod.time, "sleep", lambda s: slept.append(s))
+
+    cfg = LLMConfig.from_env()
+    assert cfg.section_max_workers == 1
+    assert cfg.rate_limit_backoff_s >= 1.0
+
+    class _RateLimitedTwiceModels:
+        def __init__(self):
+            self.n = 0
+
+        def generate_content(self, **_kwargs):
+            self.n += 1
+            if self.n == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED quota")
+            if self.n == 2:
+                raise RuntimeError("429 rate limit exceeded, please retry in 3.5s")
+            return type("Resp", (), {"parsed": SemanticAuditResponse(verdict=AuditVerdict.PASS, issues=[])})()
+
+    client = GeminiClient(
+        api_key="dummy",
+        config=LLMConfig(max_retries=1, rate_limit_max_retries=3, rate_limit_backoff_s=2.0),
+        client=type("C", (), {"models": _RateLimitedTwiceModels()})(),
+    )
+    res = client.generate_structured(
+        prompt="audit", system_prompt="sys", schema=SemanticAuditResponse, task_name="semantic_audit"
+    )
+    assert res.verdict == AuditVerdict.PASS
+    assert client.last_call_metadata["rate_limit_retries"] == 2
+    assert len(slept) == 2 and slept[0] >= 2.0 and slept[1] == 3.5
+
+    # live_probe rejects arbitrary directories and missing/placeholder keys
+    with pytest.raises(ValueError, match="synthetic eval cases"):
+        live_probe.validate_synthetic_cases_dir(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "your_gemini_api_key_here")
+    monkeypatch.setattr(live_probe, "_read_env_or_dotenv", lambda k: "your_gemini_api_key_here" if k == "GEMINI_API_KEY" else None)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        live_probe.run_live_synthetic_probe()

@@ -365,7 +365,7 @@ def test_cli_prompt_mode_end_to_end_live_postgres(tmp_path):
                 )
                 vr = cur.fetchone()
                 assert "Apex Valve Robotics" in vr[0]
-                assert "EXPLAIN_V2" == vr[3]
+                assert "EXPLAIN_V3" == vr[3]
                 assert vr[2] == "pass"
     finally:
         with psycopg.connect(db_url) as conn:

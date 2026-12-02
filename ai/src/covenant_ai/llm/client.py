@@ -14,11 +14,17 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 T = TypeVar("T", bound=BaseModel)
 
-WRITER_TASKS: frozenset[str] = frozenset({"explain_narrative", "narrative"})
+WRITER_TASKS: frozenset[str] = frozenset({
+    "explain_narrative",
+    "narrative",
+    "section_valuation_positioning",
+    "section_peer_and_operational_takeaways",
+    "section_key_risks_and_caveats",
+})
 
 
 class LLMWorkload(StrEnum):
@@ -107,6 +113,9 @@ class LLMConfig(BaseModel):
     fast_timeout_s: float = 25.0
     writer_timeout_s: float = 60.0
     max_retries: int = 1
+    rate_limit_max_retries: int = Field(default=3, ge=0, le=6)
+    rate_limit_backoff_s: float = Field(default=2.0, ge=0.0, le=30.0)
+    section_max_workers: int = Field(default=1, ge=1, le=3)
 
     def resolve_workload(self, task_name: str) -> LLMWorkload:
         """Map task name to latency/output budget workload."""
@@ -133,12 +142,16 @@ class LLMConfig(BaseModel):
     @classmethod
     def from_env(cls) -> "LLMConfig":
         """Build routing config from env (COVENANT_LLM_MODEL forces single-model mode)."""
+        workers_raw = (_read_env_or_dotenv("COVENANT_LLM_MAX_WORKERS") or "").strip()
+        workers = 1
+        if workers_raw.isdigit():
+            workers = min(max(int(workers_raw), 1), 3)
         single = _read_env_or_dotenv("COVENANT_LLM_MODEL")
         if single:
-            return cls(fast_model=single.strip(), writer_model=single.strip())
+            return cls(fast_model=single.strip(), writer_model=single.strip(), section_max_workers=workers)
         fast = (_read_env_or_dotenv("COVENANT_FAST_MODEL") or DEFAULT_LLM_MODEL).strip()
         writer = (_read_env_or_dotenv("COVENANT_WRITER_MODEL") or fast).strip()
-        return cls(fast_model=fast, writer_model=writer)
+        return cls(fast_model=fast, writer_model=writer, section_max_workers=workers)
 
 
 class LLMInterceptor(Protocol):
