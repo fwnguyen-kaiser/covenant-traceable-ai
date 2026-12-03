@@ -49,8 +49,15 @@ def _next_review_event_link(
         """,
         (str(run_id),),
     ).fetchall()
-    if existing_rows and _verify_review_event_chain([r[:10] for r in existing_rows], str(run_id)) == "broken":
-        raise ConflictAppError("Review event audit chain verification failed (possible DB tampering).")
+    chain_status = (
+        _verify_review_event_chain([r[:10] for r in existing_rows], str(run_id))
+        if existing_rows
+        else "unhashed"
+    )
+    if chain_status in {"broken", "unverified_missing_key"}:
+        raise ConflictAppError(
+            "Review event audit chain verification failed: signing key unavailable or chain tampered."
+        )
     prev_seq = max((int(r[10] or 0) for r in existing_rows), default=0)
     next_seq = max(prev_seq, len(existing_rows)) + 1
     prev_hash = str(existing_rows[-1][9]) if (existing_rows and existing_rows[-1][9]) else "GENESIS"
@@ -125,16 +132,8 @@ class ReviewService:
         self.repo = repo
         self.authz = AuthorizationService(repo.db_url)
 
-    def get_frozen_packet(
-        self,
-        thread_id: str,
-        *,
-        actor: ActorContext | None = None,
-    ) -> dict[str, Any]:
-        """Load canonical frozen packet; enforces case RBAC when actor is supplied."""
-        if actor is not None:
-            case_id = self.authz.resolve_case_id_for_thread(thread_id)
-            self.authz.require_can_view_case(actor, case_id)
+    def get_frozen_packet_internal(self, thread_id: str) -> dict[str, Any]:
+        """Load canonical frozen packet strictly for trusted internal service finalization."""
         try:
             pkt = self.repo.review_report(thread_id)
         except ValueError as exc:
@@ -142,6 +141,37 @@ class ReviewService:
                 raise ConflictAppError(str(exc)) from exc
             raise
         return self._enrich_review_metadata(pkt)
+
+    def get_legacy_cli_packet(self, thread_id: str) -> dict[str, Any]:
+        """Load frozen packet strictly for legacy_cli runs; reject web_managed ownership crossings."""
+        with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
+            row = conn.execute(
+                """
+                SELECT c.management_mode
+                FROM analysis_runs r
+                JOIN cases c ON c.id = r.case_id
+                WHERE r.thread_id = %s;
+                """,
+                (thread_id,),
+            ).fetchone()
+        if row is None:
+            raise RunNotFoundError("No run found for thread.")
+        if str(row[0]) == "web_managed":
+            raise ForbiddenActionError(
+                "Web-managed cases require authenticated web access instead of local CLI report access."
+            )
+        return self.get_frozen_packet_internal(thread_id)
+
+    def get_frozen_packet(
+        self,
+        thread_id: str,
+        *,
+        actor: ActorContext,
+    ) -> dict[str, Any]:
+        """Load canonical frozen packet after enforcing case membership RBAC."""
+        case_id = self.authz.resolve_case_id_for_thread(thread_id)
+        self.authz.require_can_view_case(actor, case_id)
+        return self.get_frozen_packet_internal(thread_id)
 
     def get_frozen_packet_by_run(
         self,
@@ -162,20 +192,41 @@ class ReviewService:
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
                 """
-                SELECT c.management_mode
+                SELECT r.id, c.management_mode
                 FROM analysis_runs r
                 JOIN cases c ON c.id = r.case_id
                 WHERE r.thread_id = %s;
                 """,
                 (thread_id,),
             ).fetchone()
-        if row is None:
-            raise RunNotFoundError("No run found for thread.")
-        if str(row[0]) == "web_managed":
-            raise ForbiddenActionError(
-                "Web-managed cases require authenticated web reviewer/admin sign-off instead of local CLI SID."
-            )
-        return self.repo.review_report(thread_id, digest)
+            if row is None:
+                raise RunNotFoundError("No run found for thread.")
+            run_id = UUID(str(row[0]))
+            if str(row[1]) == "web_managed":
+                raise ForbiddenActionError(
+                    "Web-managed cases require authenticated web reviewer/admin sign-off instead of local CLI SID."
+                )
+            ev_rows = conn.execute(
+                """
+                SELECT stage, digest, actor_id, NULL, actor_type, actor_sid,
+                       comment, created_at, prev_event_hash, event_hash
+                FROM report_review_events
+                WHERE run_id = %s
+                ORDER BY chain_seq ASC NULLS LAST, created_at ASC, id ASC;
+                """,
+                (str(run_id),),
+            ).fetchall()
+            if ev_rows and _verify_review_event_chain(ev_rows, str(run_id)) in {"broken", "unverified_missing_key"}:
+                raise ConflictAppError(
+                    "Review event audit chain verification failed: signing key unavailable or chain tampered."
+                )
+        try:
+            return self.repo.review_report(thread_id, digest)
+        except ValueError as exc:
+            msg = str(exc).lower()
+            if "integrity" in msg or "hmac" in msg or "signing key" in msg:
+                raise ConflictAppError(str(exc)) from exc
+            raise
 
     def _enrich_review_metadata(self, packet: dict[str, Any]) -> dict[str, Any]:
         run_id = packet.get("run_id")
@@ -251,7 +302,7 @@ class ReviewService:
             if expected_digest is not None and expected_digest != digest:
                 raise ConflictAppError("Packet changed. Reload and inspect the report before submitting.")
             try:
-                verify_stored_packet_hmac(run_id, digest, row[4])
+                verify_stored_packet_hmac(run_id, digest, row[4], require_verified=True)
             except ValueError as exc:
                 raise ConflictAppError(str(exc)) from exc
             chain_seq, prev_hash, ev_hash = _next_review_event_link(
@@ -328,7 +379,7 @@ class ReviewService:
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: viewed report differs from frozen snapshot.")
             try:
-                verify_stored_packet_hmac(run_id, live_digest, stored_hmac)
+                verify_stored_packet_hmac(run_id, live_digest, stored_hmac, require_verified=True)
             except ValueError as exc:
                 raise ConflictAppError(str(exc)) from exc
 
@@ -424,7 +475,7 @@ class ReviewService:
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: release must target the exact reviewed digest.")
             try:
-                verify_stored_packet_hmac(run_id, live_digest, stored_hmac)
+                verify_stored_packet_hmac(run_id, live_digest, stored_hmac, require_verified=True)
             except ValueError as exc:
                 raise ConflictAppError(str(exc)) from exc
 

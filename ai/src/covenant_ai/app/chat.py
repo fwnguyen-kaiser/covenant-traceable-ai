@@ -9,7 +9,7 @@ from uuid import UUID
 import psycopg
 
 from covenant_ai.app.authz import ActorContext, AuthorizationService
-from covenant_ai.app.cases import CaseService
+from covenant_ai.app.cases import CaseService, validate_web_intake_payload
 from covenant_ai.app.errors import ConflictAppError, RunNotFoundError, ValidationAppError
 from covenant_ai.app.runs import ValuationRunnerService
 from covenant_ai.domain.intake import create_company_profile_from_intake
@@ -142,9 +142,9 @@ class AgentChatService:
         ):
             raise ConflictAppError("The profile changed. Reload and check the latest version before starting.")
         if intake_overrides is not None:
-            answers = dict(intake_overrides)
+            answers = validate_web_intake_payload(intake_overrides)
             try:
-                create_company_profile_from_intake(answers)
+                create_company_profile_from_intake(answers, trusted_server_metadata=False)
             except ValueError as exc:
                 raise ValidationAppError(
                     str(exc),

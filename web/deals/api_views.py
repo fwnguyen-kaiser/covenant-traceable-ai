@@ -204,14 +204,21 @@ def api_profiles(request: HttpRequest, actor: ActorContext, case_id: UUID) -> Js
         except (TypeError, ValueError) as exc:
             raise ValidationAppError("base_version must be an integer.") from exc
 
-    answers = data.get("intake_answers") if isinstance(data.get("intake_answers"), dict) else data
-    partial = bool(data.get("partial", False))
+    raw_partial = data.get("partial", False)
+    if not isinstance(raw_partial, bool):
+        raise ValidationAppError("partial must be a boolean.", field_errors={"partial": "Boolean required."})
+    if "intake_answers" in data:
+        if not isinstance(data.get("intake_answers"), dict):
+            raise ValidationAppError("intake_answers must be an object.", field_errors={"intake_answers": "Must be a JSON object."})
+        answers = dict(data["intake_answers"])
+    else:
+        answers = {k: v for k, v in data.items() if k != "partial"}
     created = svc.add_profile_version(
         case_id,
         answers,
         expected_version=base_ver,
         actor=actor,
-        partial_update=partial,
+        partial_update=raw_partial,
     )
     return JsonResponse(_serialize_profile(created), status=201)
 
@@ -230,7 +237,9 @@ def api_case_runs(request: HttpRequest, actor: ActorContext, case_id: UUID) -> J
     if request.method == "GET":
         return JsonResponse({"runs": svc.list_runs(case_id, actor=actor)})
     data = _parse_json(request)
-    overrides = data.get("intake_answers") if isinstance(data.get("intake_answers"), dict) else None
+    if "intake_answers" in data and data["intake_answers"] is not None and not isinstance(data["intake_answers"], dict):
+        raise ValidationAppError("intake_answers must be an object.", field_errors={"intake_answers": "Must be a JSON object."})
+    overrides = data.get("intake_answers")
     chat = AgentChatService(_db_url(), auto_migrate=False)
     version = data.get("base_version")
     if version is not None and type(version) is not int:

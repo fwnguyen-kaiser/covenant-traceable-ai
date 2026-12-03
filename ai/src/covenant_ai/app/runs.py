@@ -234,7 +234,7 @@ class ValuationRunnerService:
             if state.get("valuation") and state.get("integrity_version") == 2:
                 from covenant_ai.app.reviews import ReviewService
 
-                packet = ReviewService(self.repo).get_frozen_packet(thread_id)
+                packet = ReviewService(self.repo).get_frozen_packet_internal(thread_id)
             else:
                 packet = None
             return RunStepResult(
@@ -382,7 +382,7 @@ class ValuationRunnerService:
             if state.get("valuation") and state.get("integrity_version") == 2:
                 from covenant_ai.app.reviews import ReviewService
 
-                packet = ReviewService(self.repo).get_frozen_packet(thread_id)
+                packet = ReviewService(self.repo).get_frozen_packet_internal(thread_id)
             else:
                 packet = None
             return RunStepResult(

@@ -54,6 +54,8 @@ def _parse_str_tuple(raw: Any) -> tuple[str, ...]:
 def create_company_profile_from_intake(
     answers: Mapping[str, Any],
     stage: Stage = Stage.MVP,
+    *,
+    trusted_server_metadata: bool = True,
 ) -> tuple[CompanyProfile, EbitdaAdjustmentSchedule]:
     """Validate intake answers and build CompanyProfile with normalized EBITDA.
 
@@ -135,16 +137,27 @@ def create_company_profile_from_intake(
                 if isinstance(item, AdjustmentLineItem):
                     items.append(item)
                 elif isinstance(item, dict):
-                    src_raw = item.get("inference_source", InferenceSource.USER_EXPLICIT.value)
+                    if not trusted_server_metadata and any(
+                        k in item and item[k] is not None
+                        for k in ("quote_verified", "confidence", "inference_source")
+                    ):
+                        raise ValueError(
+                            "Server-owned adjustment verification metadata is not permitted on untrusted intake."
+                        )
+                    src_raw = (
+                        item.get("inference_source", InferenceSource.USER_EXPLICIT.value)
+                        if trusted_server_metadata
+                        else InferenceSource.USER_EXPLICIT.value
+                    )
                     items.append(
                         AdjustmentLineItem(
                             category=AdjustmentCategory(item.get("category", "other")),
                             description=str(item.get("description", "")),
                             amount=parse_amount(item.get("amount")),
                             source_note=str(item.get("source_note", "")),
-                            confidence=item.get("confidence"),
+                            confidence=item.get("confidence") if trusted_server_metadata else None,
                             evidence_quote=item.get("evidence_quote"),
-                            quote_verified=item.get("quote_verified"),
+                            quote_verified=item.get("quote_verified") if trusted_server_metadata else None,
                             inference_source=InferenceSource(src_raw),
                         )
                     )
@@ -215,7 +228,17 @@ def create_company_profile_from_intake(
     geography_region = infer_geography_region(geography)
     credit_rating = str(answers.get("credit_rating") or "").strip() or None
 
-    inconsistencies: list[str] = list(_parse_str_tuple(answers.get("inconsistencies")))
+    if not trusted_server_metadata:
+        if answers.get("inference_provenance") is not None or answers.get("inconsistencies") is not None:
+            raise ValueError(
+                "Server-owned provenance or inconsistency metadata is not permitted on untrusted intake."
+            )
+
+    inconsistencies: list[str] = (
+        list(_parse_str_tuple(answers.get("inconsistencies")))
+        if trusted_server_metadata
+        else []
+    )
 
     sub_ind = str(answers.get("sub_industry") or "").strip().lower()
     if sub_ind and not is_valid_sub_industry(industry, sub_ind):
@@ -252,7 +275,7 @@ def create_company_profile_from_intake(
             geography=geos,
         )
 
-    raw_prov = answers.get("inference_provenance")
+    raw_prov = answers.get("inference_provenance") if trusted_server_metadata else None
     provenance: dict[str, FieldInference] = {}
     if isinstance(raw_prov, Mapping):
         for k, v in raw_prov.items():

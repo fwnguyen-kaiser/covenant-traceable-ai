@@ -113,11 +113,14 @@ def verify_stored_packet_hmac(
     stored_hmac: str | None,
     *,
     key: bytes | None = None,
+    require_verified: bool = False,
 ) -> str:
     """Verify packet HMAC against external key; raise ValueError on tamper or missing expected MAC."""
     signing_key = key if key is not None else resolve_packet_signing_key()
     if stored_hmac:
         if signing_key is None:
+            if require_verified:
+                raise ValueError("Packet integrity verification failed: signing key is unavailable.")
             return "unverified_missing_key"
         expected = compute_packet_hmac(run_id, digest, signing_key)
         if not hmac.compare_digest(stored_hmac, expected):
@@ -476,7 +479,12 @@ class PostgresCaseRepository:
                 raise ValueError("No versioned report is available for this thread.")
             run_id, case_id, packet, stored_hmac = row
             fingerprint = packet_sha256_digest(packet)
-            sig_status = verify_stored_packet_hmac(run_id, fingerprint, stored_hmac)
+            sig_status = verify_stored_packet_hmac(
+                run_id,
+                fingerprint,
+                stored_hmac,
+                require_verified=(digest is not None),
+            )
             if digest is not None:
                 reviewer = authorized_windows_reviewer()
                 if fingerprint != digest or packet.get("audit_verdict") not in {"warn", "pass"}:

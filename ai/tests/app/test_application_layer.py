@@ -204,7 +204,7 @@ def test_app_runner_and_cli_parity_plus_second_run_isolation(tmp_path):
         assert {r["profile_version"] for r in runs} == {1, 2}
 
         # Run 1's frozen packet and digest remain completely unchanged
-        assert reviews.get_frozen_packet(app_tid1) == app_pkt1
+        assert reviews.get_legacy_cli_packet(app_tid1) == app_pkt1
     finally:
         _cleanup_threads_and_cases(repo.db_url, [cli_tid, app_tid1, app_tid2], created_case_ids)
 

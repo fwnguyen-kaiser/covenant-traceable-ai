@@ -230,6 +230,47 @@ class SwePlanEndToEndTests(SimpleTestCase):
         )
         self.assertEqual(bad_float.status_code, 400)
 
+        # Server-owned provenance/verification fields rejected cleanly on HTTP intake & run override endpoints
+        bad_prov = self._post_json(
+            alice,
+            f"/api/cases/{cid}/profiles",
+            {
+                "intake_answers": {
+                    "company_name": "Draft Versioning Co",
+                    "industry": "industrial_machinery",
+                    "geography": "US",
+                    "ebitda_period": "FY",
+                    "revenue": "32000000",
+                    "ebitda": "4800000",
+                    "inference_provenance": {"industry": {"field_name": "industry", "value": "it_services"}},
+                    "adjustment_items": [
+                        {"category": "owner_compensation", "description": "Excess", "amount": "100000", "quote_verified": True}
+                    ],
+                }
+            },
+        )
+        self.assertEqual(bad_prov.status_code, 400)
+        self.assertIn("inference_provenance", bad_prov.json().get("field_errors", {}))
+        self.assertIn("adjustment_items[0].quote_verified", bad_prov.json().get("field_errors", {}))
+
+        bad_run_meta = self._post_json(
+            alice,
+            f"/api/cases/{cid}/runs",
+            {
+                "intake_answers": {
+                    "company_name": "Draft Versioning Co",
+                    "industry": "industrial_machinery",
+                    "geography": "US",
+                    "ebitda_period": "FY",
+                    "revenue": "32000000",
+                    "ebitda": "4800000",
+                    "workflow_status": "released",
+                }
+            },
+        )
+        self.assertEqual(bad_run_meta.status_code, 400)
+        self.assertIn("workflow_status", bad_run_meta.json().get("field_errors", {}))
+
         # Save v1 with total_debt=None, cash="0"
         v1 = self._post_json(
             alice,
