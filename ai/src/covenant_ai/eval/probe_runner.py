@@ -15,8 +15,8 @@ from pydantic import BaseModel, Field
 
 from covenant_ai.domain.models import AuditVerdict
 from covenant_ai.graph.checkpointer import build_checkpointer_serde
-from covenant_ai.graph.workflow import create_valuation_graph
-from covenant_ai.llm.client import LLMClient, require_local_client
+from covenant_ai.graph.workflow import create_synthetic_eval_graph, create_valuation_graph
+from covenant_ai.llm.client import LLMClient, require_local_client, require_synthetic_eval_client
 from covenant_ai.llm.fake import FakeLLMClient
 from covenant_ai.llm.local_demo import LocalShowcaseLLMClient
 from covenant_ai.providers.fake import FakeProvider
@@ -223,14 +223,23 @@ class _TelemetryLLMProxy:
                 self.rate_limit_retries += int(meta.get("rate_limit_retries") or 0)
 
 
-def run_eval_case(spec: EvalCaseSpec, *, llm_client: LLMClient | None = None) -> EvalCaseResult:
+def run_eval_case(
+    spec: EvalCaseSpec,
+    *,
+    llm_client: LLMClient | None = None,
+    allow_synthetic_remote: bool = False,
+) -> EvalCaseResult:
     """Execute one benchmark end-to-end across intake -> HITL -> valuation -> explain -> audit."""
     started = time.perf_counter()
     raw_llm: LLMClient = llm_client or _HybridEvalLLMClient(spec.scripted_intake)
-    require_local_client(raw_llm)
+    if allow_synthetic_remote:
+        require_synthetic_eval_client(raw_llm)
+    else:
+        require_local_client(raw_llm)
     active_llm = _TelemetryLLMProxy(raw_llm)
     provider = _build_fixture_provider(spec.peer_tickers)
-    app = create_valuation_graph(
+    graph_factory = create_synthetic_eval_graph if allow_synthetic_remote else create_valuation_graph
+    app = graph_factory(
         provider,
         checkpointer=MemorySaver(serde=build_checkpointer_serde()),
         llm_client=active_llm,
@@ -338,8 +347,11 @@ def run_eval_suite(
     llm_client: LLMClient | None = None,
     case_ids: Sequence[str] | None = None,
     inter_case_sleep_s: float = 0.0,
+    allow_synthetic_remote: bool = False,
 ) -> EvalSuiteSummary:
     """Execute configured benchmark fixtures and aggregate metrics."""
+    if allow_synthetic_remote and (cases_dir or DEFAULT_CASES_DIR).resolve() != DEFAULT_CASES_DIR.resolve():
+        raise ValueError("Synthetic remote evaluation is permitted ONLY for approved default synthetic fixtures.")
     specs = load_eval_cases(cases_dir)
     if case_ids:
         wanted = set(case_ids)
@@ -348,5 +360,11 @@ def run_eval_suite(
     for idx, spec in enumerate(specs):
         if idx > 0 and inter_case_sleep_s > 0:
             time.sleep(inter_case_sleep_s)
-        results.append(run_eval_case(spec, llm_client=llm_client))
+        results.append(
+            run_eval_case(
+                spec,
+                llm_client=llm_client,
+                allow_synthetic_remote=allow_synthetic_remote,
+            )
+        )
     return EvalSuiteSummary(results=tuple(results))

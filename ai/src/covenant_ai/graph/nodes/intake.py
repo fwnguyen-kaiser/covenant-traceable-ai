@@ -13,7 +13,7 @@ from covenant_ai.domain.intake import create_company_profile_from_intake
 from covenant_ai.domain.intake_questions import missing_required
 from covenant_ai.domain.models import CompanyProfile, FinancialDatapoint, SourceType
 from covenant_ai.graph.state import ValuationState
-from covenant_ai.llm.client import LLMClient, require_local_client
+from covenant_ai.llm.client import LLMClient, require_local_client, require_synthetic_eval_client
 from covenant_ai.llm.intake_agent import extract_intake_from_text
 
 MAX_INTAKE_CLARIFY = 3
@@ -23,7 +23,21 @@ def _trace(node: str, status: str, detail: str) -> list[dict[str, str]]:
     return [{"node": node, "status": status, "detail": detail}]
 
 
-def make_intake_node(llm_client: LLMClient | None = None):
+def _coerce_intake_turns(state: ValuationState) -> list[dict[str, Any]]:
+    """Build or preserve server-ordered intake turns without splitting raw text."""
+    existing = state.get("intake_turns")
+    if isinstance(existing, list) and existing:
+        return sorted(
+            [dict(t) for t in existing if isinstance(t, dict) and str(t.get("text") or "").strip()],
+            key=lambda t: int(t.get("turn_index", 0)),
+        )
+    raw = str(state.get("raw_input") or "").strip()
+    if not raw:
+        return []
+    return [{"turn_index": 0, "source": "initial_raw", "text": raw}]
+
+
+def make_intake_node(llm_client: LLMClient | None = None, *, allow_synthetic_benchmark: bool = False):
     """Factory creating intake_node supporting both structured inputs and raw_input text."""
 
     def intake_node(state: ValuationState) -> dict[str, Any]:
@@ -34,6 +48,7 @@ def make_intake_node(llm_client: LLMClient | None = None):
         intake_answers = state.get("intake_answers")
         schedule = state.get("adjustment_schedule")
         raw_input = state.get("raw_input")
+        turns = _coerce_intake_turns(state)
 
         ledger_updates = []
         default_ind = Industry.APPLICATION_SOFTWARE.value
@@ -49,7 +64,7 @@ def make_intake_node(llm_client: LLMClient | None = None):
                 fields.append("ebitda_period")
                 questions.append("Which period do the figures cover, FY or LTM?")
             return {
-                "intake_answers": confirmed, "intake_provenance": {}, "clarify_needed": True,
+                "intake_answers": confirmed, "intake_turns": turns, "intake_provenance": {}, "clarify_needed": True,
                 "clarify_payload": {"action": "intake_clarify", "structured": True, "error": reason,
                                     "missing_fields": fields, "questions": questions},
                 "inconsistencies": list(dict.fromkeys([*inconsistencies, reason])),
@@ -57,14 +72,21 @@ def make_intake_node(llm_client: LLMClient | None = None):
             }
 
         structured_retry = bool((state.get("clarify_payload") or {}).get("structured"))
-        if raw_input and profile is None and not structured_retry:
+        if (raw_input or turns) and profile is None and not structured_retry:
             if llm_client is None:
                 return request_structured_intake("The local extraction client is unavailable. Confirm the fields directly in USD.")
-            require_local_client(llm_client)
+            if allow_synthetic_benchmark:
+                require_synthetic_eval_client(llm_client)
+            else:
+                require_local_client(llm_client)
             try:
                 prep = extract_intake_from_text(
-                    llm_client, raw_input, existing_answers=intake_answers,
+                    llm_client,
+                    raw_input or "\n".join(str(t.get("text") or "") for t in turns),
+                    existing_answers=intake_answers,
                     locked_overrides=state.get("locked_intake_fields"),
+                    intake_turns=turns or None,
+                    allow_synthetic_benchmark=allow_synthetic_benchmark,
                 )
             except Exception as exc:
                 return request_structured_intake(
@@ -88,6 +110,7 @@ def make_intake_node(llm_client: LLMClient | None = None):
                     return request_structured_intake("Free-text clarification is incomplete. Confirm the fields directly in USD.")
                 return {
                     "intake_answers": json_answers,
+                    "intake_turns": turns,
                     "clarify_needed": True,
                     "clarify_payload": prep.clarify_payload,
                     "intake_provenance": prov_json,
@@ -200,6 +223,8 @@ def make_intake_node(llm_client: LLMClient | None = None):
         }
         if intake_answers is not None:
             out["intake_answers"] = intake_answers
+        if turns:
+            out["intake_turns"] = turns
         if schedule:
             out["adjustment_schedule"] = schedule
         if ledger_updates:
@@ -246,9 +271,13 @@ def intake_clarify_node(state: ValuationState) -> dict[str, Any]:
                     locked_prev[k] = v
                     has_structured = True
             if msg or has_structured:
-                new_raw = f"{raw_prev}\nUser clarification: {msg}" if msg else raw_prev
+                turns_next = _coerce_intake_turns(state)
+                if msg:
+                    next_idx = max((int(t.get("turn_index", 0)) for t in turns_next), default=-1) + 1
+                    turns_next.append({"turn_index": next_idx, "source": "clarification", "text": msg})
                 return {
-                    "raw_input": new_raw.strip(),
+                    "raw_input": raw_prev,
+                    "intake_turns": turns_next,
                     "intake_answers": answers_prev,
                     "locked_intake_fields": locked_prev,
                     "clarify_needed": False,
@@ -256,9 +285,12 @@ def intake_clarify_node(state: ValuationState) -> dict[str, Any]:
                     "trace_steps": _trace("intake_clarify", "ok", f"Received clarification turn #{clarify_count}"),
                 }
         elif isinstance(res, str) and res.strip():
-            new_raw = f"{raw_prev}\nUser clarification: {res.strip()}"
+            turns_next = _coerce_intake_turns(state)
+            next_idx = max((int(t.get("turn_index", 0)) for t in turns_next), default=-1) + 1
+            turns_next.append({"turn_index": next_idx, "source": "clarification", "text": res.strip()})
             return {
-                "raw_input": new_raw.strip(),
+                "raw_input": raw_prev,
+                "intake_turns": turns_next,
                 "intake_answers": answers_prev,
                 "locked_intake_fields": locked_prev,
                 "clarify_needed": False,

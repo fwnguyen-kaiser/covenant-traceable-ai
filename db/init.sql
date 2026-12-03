@@ -189,6 +189,9 @@ CREATE TABLE IF NOT EXISTS report_approvals (
     run_id UUID PRIMARY KEY REFERENCES analysis_runs(id) ON DELETE CASCADE,
     digest TEXT NOT NULL,
     packet_hmac TEXT,
+    client_version INT,
+    client_content_hash TEXT,
+    client_content_hmac TEXT,
     reviewer_sid TEXT NOT NULL,
     actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
     actor_type VARCHAR(20) NOT NULL DEFAULT 'windows_sid',
@@ -200,6 +203,8 @@ CREATE TABLE IF NOT EXISTS report_review_events (
     run_id UUID NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
     stage VARCHAR(30) NOT NULL CHECK (stage IN ('submitted', 'reviewed', 'changes_requested', 'released')),
     digest TEXT,
+    client_version INT,
+    client_content_hash TEXT,
     chain_seq INT,
     prev_event_hash TEXT,
     event_hash TEXT,
@@ -210,6 +215,30 @@ CREATE TABLE IF NOT EXISTS report_review_events (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_review_events_run ON report_review_events(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS client_report_versions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    run_id UUID NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+    client_version INT NOT NULL,
+    packet_digest TEXT NOT NULL,
+    renderer_version VARCHAR(50) NOT NULL,
+    model_payload JSONB NOT NULL,
+    content_md TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    content_hmac TEXT,
+    status VARCHAR(30) NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft', 'submitted', 'reviewed', 'changes_requested', 'released', 'superseded')),
+    created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    submitted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    submitted_at TIMESTAMPTZ,
+    reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    reviewed_at TIMESTAMPTZ,
+    released_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    released_at TIMESTAMPTZ,
+    UNIQUE (run_id, client_version)
+);
+CREATE INDEX IF NOT EXISTS idx_client_reports_run ON client_report_versions(run_id, client_version DESC);
 
 CREATE TABLE IF NOT EXISTS run_commands (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

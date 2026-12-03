@@ -138,6 +138,8 @@ meter::-moz-meter-bar { background: var(--accent); }
 .badge { font-size: .875rem; color: var(--muted); }
 .badge-ok { color: var(--accent); }
 .badge-warn { color: var(--warning); }
+.client-deliverable { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+#client-preview-md { overflow-x: auto; max-width: 100%; font-size: .875rem; margin-top: .75rem; }
 @container (max-width: 42rem) {
   .case-row { grid-template-columns: minmax(0,1fr); }
   .case-row span { font-size: .875rem; }

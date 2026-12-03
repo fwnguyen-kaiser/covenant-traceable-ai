@@ -119,7 +119,7 @@ class SectionTextDraft(BaseModel):
     @field_validator("claims")
     @classmethod
     def require_non_empty_claims(cls, values: list[str]) -> list[str]:
-        cleaned = [v.strip() for v in values if v and v.strip()]
+        cleaned = [v.strip()[:1000] for v in values if v and v.strip()]
         if not cleaned:
             raise ValueError("Section must contain at least one non-empty grounded claim.")
         return cleaned

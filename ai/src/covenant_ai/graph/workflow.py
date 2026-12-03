@@ -29,7 +29,13 @@ from covenant_ai.graph.nodes import (
     valuation_node,
 )
 from covenant_ai.graph.state import ValuationState
-from covenant_ai.llm.client import LLMClient, require_local_client
+from covenant_ai.llm.client import (
+    LLMClient,
+    require_local_client,
+    require_synthetic_eval_client,
+    strip_config_callbacks,
+    suppress_external_tracing,
+)
 from covenant_ai.providers.base import MarketDataProvider
 
 
@@ -47,42 +53,53 @@ class CaseGraph:
             raise ValueError("Thread already exists. Resume the saved case or use a new thread.")
 
     def invoke(self, input, config=None, **kwargs):
-        self._check_start(input, config)
-        return self.graph.invoke(input, config, **kwargs)
+        safe_cfg = strip_config_callbacks(config)
+        with suppress_external_tracing():
+            self._check_start(input, safe_cfg)
+            return self.graph.invoke(input, safe_cfg, **kwargs)
 
     def stream(self, input, config=None, **kwargs):
-        self._check_start(input, config)
-        yield from self.graph.stream(input, config, **kwargs)
+        safe_cfg = strip_config_callbacks(config)
+        with suppress_external_tracing():
+            self._check_start(input, safe_cfg)
+            yield from self.graph.stream(input, safe_cfg, **kwargs)
 
     async def _acheck_start(self, value, config):
         if value is not None and not isinstance(value, Command) and (await self.graph.aget_state(config)).created_at:
             raise ValueError("Thread already exists. Resume the saved case or use a new thread.")
 
     async def ainvoke(self, input, config=None, **kwargs):
-        await self._acheck_start(input, config)
-        return await self.graph.ainvoke(input, config, **kwargs)
+        safe_cfg = strip_config_callbacks(config)
+        with suppress_external_tracing():
+            await self._acheck_start(input, safe_cfg)
+            return await self.graph.ainvoke(input, safe_cfg, **kwargs)
 
     async def astream(self, input, config=None, **kwargs):
-        await self._acheck_start(input, config)
-        async for step in self.graph.astream(input, config, **kwargs):
-            yield step
+        safe_cfg = strip_config_callbacks(config)
+        with suppress_external_tracing():
+            await self._acheck_start(input, safe_cfg)
+            async for step in self.graph.astream(input, safe_cfg, **kwargs):
+                yield step
 
 
-def create_valuation_graph(
+def _assemble_valuation_graph(
     provider: MarketDataProvider,
     checkpointer: Optional[BaseCheckpointSaver] = None,
     llm_client: Optional[LLMClient] = None,
     default_explain_mode: str | None = None,
+    *,
+    allow_synthetic_benchmark: bool = False,
 ):
-    """Assemble and compile the valuation StateGraph (12 nodes with self-audit)."""
-    require_local_client(llm_client)
     resolved_explain_mode = default_explain_mode or (
         ExplainMode.LLM_HYBRID.value if llm_client is not None else ExplainMode.DETERMINISTIC.value
     )
     builder = StateGraph(ValuationState)
 
-    # Add nodes
-    builder.add_node("intake", make_intake_node(llm_client))
+    # Add nodes (keep standard 1-arg signature in private path for clean test monkeypatching)
+    if allow_synthetic_benchmark:
+        builder.add_node("intake", make_intake_node(llm_client, allow_synthetic_benchmark=True))
+    else:
+        builder.add_node("intake", make_intake_node(llm_client))
     builder.add_node("intake_clarify", intake_clarify_node)
     builder.add_node("confirm_industry", confirm_industry_node)
     builder.add_node("peer_candidates", make_peer_candidates_node(provider))
@@ -93,11 +110,28 @@ def create_valuation_graph(
     builder.add_node("quality_check", quality_check_node)
     builder.add_node("insufficient_peers", insufficient_peers_node)
     builder.add_node("valuation", valuation_node)
-    builder.add_node(
-        "explain",
-        make_explain_node(llm_client, default_explain_mode=resolved_explain_mode),
-    )
-    builder.add_node("self_audit", make_self_audit_node(llm_client))
+    if allow_synthetic_benchmark:
+        builder.add_node(
+            "explain",
+            make_explain_node(
+                llm_client,
+                default_explain_mode=resolved_explain_mode,
+                allow_synthetic_benchmark=True,
+            ),
+        )
+        builder.add_node(
+            "self_audit",
+            make_self_audit_node(llm_client, allow_synthetic_benchmark=True),
+        )
+    else:
+        builder.add_node(
+            "explain",
+            make_explain_node(llm_client, default_explain_mode=resolved_explain_mode),
+        )
+        builder.add_node(
+            "self_audit",
+            make_self_audit_node(llm_client),
+        )
 
     # Standard linear edges
     builder.add_edge(START, "intake")
@@ -151,3 +185,37 @@ def create_valuation_graph(
         checkpointer = MemorySaver()
 
     return CaseGraph(builder.compile(checkpointer=checkpointer))
+
+
+def create_valuation_graph(
+    provider: MarketDataProvider,
+    checkpointer: Optional[BaseCheckpointSaver] = None,
+    llm_client: Optional[LLMClient] = None,
+    default_explain_mode: str | None = None,
+):
+    """Assemble and compile the private valuation StateGraph enforcing local-only execution."""
+    require_local_client(llm_client)
+    return _assemble_valuation_graph(
+        provider,
+        checkpointer=checkpointer,
+        llm_client=llm_client,
+        default_explain_mode=default_explain_mode,
+        allow_synthetic_benchmark=False,
+    )
+
+
+def create_synthetic_eval_graph(
+    provider: MarketDataProvider,
+    checkpointer: Optional[BaseCheckpointSaver] = None,
+    llm_client: Optional[LLMClient] = None,
+    default_explain_mode: str | None = None,
+):
+    """Compile an isolated benchmark graph exclusively for synthetic eval fixtures."""
+    require_synthetic_eval_client(llm_client)
+    return _assemble_valuation_graph(
+        provider,
+        checkpointer=checkpointer,
+        llm_client=llm_client,
+        default_explain_mode=default_explain_mode,
+        allow_synthetic_benchmark=True,
+    )

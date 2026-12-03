@@ -112,12 +112,12 @@ def build_section_user_prompt(
     return "\n\n".join(blocks)
 
 
-def _sanitize_prompt_data(text: str) -> str:
+def _sanitize_prompt_data(text: str, *, max_len: int = 4000) -> str:
     """Neutralize control chars, XML breakouts, and fake {{fact:...}} tokens in untrusted prose."""
-    cleaned = "".join(ch for ch in str(text) if ch in "\n\t" or ord(ch) >= 32)
+    cleaned = "".join(ch for ch in str(text)[:max_len] if ch in "\n\t" or ord(ch) >= 32)
     cleaned = cleaned.replace("{{", "{ {").replace("}}", "} }")
-    cleaned = cleaned.replace("</untrusted_target_context>", "< /untrusted_target_context >")
-    cleaned = cleaned.replace("<untrusted_target_context>", "< untrusted_target_context >")
+    for tag in ("untrusted_target_context", "retry_feedback", "facts", "risks", "peer_screening", "task"):
+        cleaned = cleaned.replace(f"</{tag}>", f"< /{tag} >").replace(f"<{tag}>", f"< {tag} >")
     return cleaned.strip()
 
 EXPLAIN_TASK_INSTRUCTIONS = "\n".join([

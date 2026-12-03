@@ -29,7 +29,8 @@ _PLACEHOLDER_API_KEYS = frozenset({"", "your_gemini_api_key_here", "test-only-un
 class _SyntheticEvalGeminiWrapper:
     """Explicit eval-only adapter permitting GeminiClient ONLY inside synthetic probes."""
 
-    local_only = True
+    local_only = False
+    synthetic_benchmark_only = True
 
     def __init__(self, gemini_client: GeminiClient) -> None:
         self._gemini = gemini_client
@@ -128,6 +129,7 @@ def run_live_synthetic_probe(
         llm_client=wrapper,
         case_ids=case_ids,
         inter_case_sleep_s=inter_case_sleep_s,
+        allow_synthetic_remote=True,
     )
 
 

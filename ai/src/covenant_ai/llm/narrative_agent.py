@@ -5,7 +5,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
-from covenant_ai.llm.client import LLMClient, require_local_client
+from covenant_ai.llm.client import LLMClient, require_local_client, require_synthetic_eval_client
 from covenant_ai.llm.fact_pack import LockedFactPack, render_fact_placeholders
 from covenant_ai.llm.fake import FakeLLMClient
 from covenant_ai.llm.prompts import (
@@ -90,10 +90,14 @@ def draft_section_claims(
     fact_pack: LockedFactPack,
     *,
     prior_findings: list[dict[str, Any]] | None = None,
+    allow_synthetic_benchmark: bool = False,
     trace_id: str | None = None,
 ) -> list[str]:
     """Generate structured claims for a single fixed report section."""
-    require_local_client(client)
+    if allow_synthetic_benchmark:
+        require_synthetic_eval_client(client)
+    else:
+        require_local_client(client)
     system_prompt = build_section_system_prompt(spec)
     user_prompt = build_section_user_prompt(spec, fact_pack, prior_findings=prior_findings)
     draft = client.generate_structured(
@@ -114,13 +118,17 @@ def draft_hybrid_narrative(
     prior_findings: list[dict[str, Any]] | None = None,
     failed_section_ids: set[str] | None = None,
     existing_sections: dict[str, str] | None = None,
+    allow_synthetic_benchmark: bool = False,
     trace_id: str | None = None,
 ) -> tuple[str, str, list[str], str]:
     """Generate Hybrid IB narrative via per-section chaining (or legacy single-call mock) and render placeholders.
 
     Returns (raw_template_md, rendered_md, unknown_placeholder_keys, prompt_version).
     """
-    require_local_client(client)
+    if allow_synthetic_benchmark:
+        require_synthetic_eval_client(client)
+    else:
+        require_local_client(client)
     if uses_legacy_explain_mock(client):
         prompt = _build_explain_user_prompt(fact_pack, state, prior_findings=prior_findings)
         draft = client.generate_structured(
@@ -153,6 +161,7 @@ def draft_hybrid_narrative(
                     spec,
                     fact_pack,
                     prior_findings=prior_findings,
+                    allow_synthetic_benchmark=allow_synthetic_benchmark,
                     trace_id=trace_id,
                 )
                 for spec in specs_to_run
@@ -166,6 +175,7 @@ def draft_hybrid_narrative(
                 spec,
                 fact_pack,
                 prior_findings=prior_findings,
+                allow_synthetic_benchmark=allow_synthetic_benchmark,
                 trace_id=trace_id,
             )
             section_bodies[spec.section_id] = " ".join(claims)

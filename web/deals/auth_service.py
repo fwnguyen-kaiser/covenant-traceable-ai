@@ -6,12 +6,45 @@ from uuid import UUID
 
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import Permission, User
-from django.db import transaction
+from django.db import connection, transaction
+from psycopg.conninfo import conninfo_to_dict
 
 from covenant_ai.app.admin import AdminIdentityService
 from covenant_ai.app.authz import ActorContext, AuthorizationService
 from covenant_ai.app.errors import ForbiddenActionError
 from covenant_ai.app.runs import ensure_local_db_url
+
+
+class _DjangoCursorResult:
+    def __init__(self, cursor: Any) -> None:
+        self._cur = cursor
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+
+class _DjangoConnAdapter:
+    """Expose psycopg-style .execute() over Django's atomic transaction connection."""
+
+    def __init__(self, dj_conn: Any) -> None:
+        self._dj_conn = dj_conn
+
+    def execute(self, sql: str, params: Any = ()) -> _DjangoCursorResult:
+        cur = self._dj_conn.cursor()
+        cur.execute(sql, params)
+        return _DjangoCursorResult(cur)
+
+
+def _use_shared_django_conn(resolved_db: str) -> Any | None:
+    """Return shared Django connection adapter when resolved_db matches Django's DB."""
+    dj_name = str(connection.settings_dict.get("NAME") or "")
+    target_name = str(conninfo_to_dict(resolved_db).get("dbname") or "")
+    if dj_name and target_name and dj_name == target_name:
+        return _DjangoConnAdapter(connection)
+    return None
 
 
 def _release_permission() -> Permission:
@@ -43,6 +76,7 @@ def provision_web_user(
         )
         if can_release_report:
             dj_user.user_permissions.add(_release_permission())
+        shared_conn = _use_shared_django_conn(resolved_db)
         domain_uid = admin_svc.register_domain_user(
             email=clean_email,
             role=role,
@@ -51,6 +85,7 @@ def provision_web_user(
             actor_id=actor_id,
             is_active=True,
             can_release_report=can_release_report,
+            conn=shared_conn,
         )
     return dj_user, domain_uid
 
@@ -63,24 +98,26 @@ def activate_legacy_domain_user(
     actor_id: UUID | None = None,
     db_url: str | None = None,
 ) -> User:
-    """Reset/verify credentials for a pre-migration public.users UUID row."""
+    """Reset/verify credentials for a pre-migration public.users UUID row atomically."""
     clean_email = email.strip().lower()
     resolved_db = ensure_local_db_url(db_url)
     admin_svc = AdminIdentityService(resolved_db)
 
     with transaction.atomic():
-        dj_user, created = User.objects.get_or_create(
+        dj_user, _ = User.objects.get_or_create(
             username=clean_email,
             defaults={"email": clean_email, "is_active": True},
         )
         dj_user.set_password(new_password)
         dj_user.is_active = True
         dj_user.save()
+        shared_conn = _use_shared_django_conn(resolved_db)
         admin_svc.activate_legacy_user(
             user_id=domain_user_id,
             django_user_id=dj_user.id,
             password_hash=dj_user.password,
             actor_id=actor_id,
+            conn=shared_conn,
         )
     return dj_user
 
@@ -93,24 +130,27 @@ def update_user_role_and_status(
     is_active: bool | None = None,
     db_url: str | None = None,
 ) -> dict[str, Any]:
-    """Update user role/active flag while enforcing real-time Django account lock."""
+    """Update user role/active flag atomically across domain public.users and Django auth_user."""
     resolved_db = ensure_local_db_url(db_url)
     admin_svc = AdminIdentityService(resolved_db)
-    updated = admin_svc.update_user_account(
-        target_user_id=target_user_id,
-        role=role,
-        is_active=is_active,
-        actor_id=actor.user_id,
-    )
-    dj_id = updated.get("django_user_id")
-    if dj_id is not None:
-        dj_user = User.objects.filter(id=dj_id).first()
-        if dj_user is not None:
-            if is_active is not None:
-                dj_user.is_active = bool(is_active)
-            if role is not None:
-                dj_user.is_staff = role == "admin"
-            dj_user.save()
+    with transaction.atomic():
+        shared_conn = _use_shared_django_conn(resolved_db)
+        updated = admin_svc.update_user_account(
+            target_user_id=target_user_id,
+            role=role,
+            is_active=is_active,
+            actor_id=actor.user_id,
+            conn=shared_conn,
+        )
+        dj_id = updated.get("django_user_id")
+        if dj_id is not None:
+            dj_user = User.objects.select_for_update().filter(id=dj_id).first()
+            if dj_user is not None:
+                if is_active is not None:
+                    dj_user.is_active = is_active
+                if role is not None:
+                    dj_user.is_staff = role == "admin"
+                dj_user.save()
     return updated
 
 
@@ -121,24 +161,25 @@ def set_user_release_capability(
     actor: ActorContext,
     db_url: str | None = None,
 ) -> None:
-    """Explicit audited grant/revocation for report.release (separate from role form)."""
+    """Explicit audited atomic grant/revocation for report.release (domain + Django perm)."""
     resolved_db = ensure_local_db_url(db_url)
     admin_svc = AdminIdentityService(resolved_db)
-    admin_svc.set_release_permission(
-        target_user_id=target_user_id,
-        can_release=can_release,
-        actor_id=actor.user_id,
-    )
-    authz = AuthorizationService(resolved_db)
-    target = authz.load_actor_by_id(target_user_id)
-    if target and target.django_user_id is not None:
-        dj_user = User.objects.filter(id=target.django_user_id).first()
-        if dj_user is not None:
-            perm = _release_permission()
-            if can_release:
-                dj_user.user_permissions.add(perm)
-            else:
-                dj_user.user_permissions.remove(perm)
+    with transaction.atomic():
+        shared_conn = _use_shared_django_conn(resolved_db)
+        dj_id = admin_svc.set_release_permission(
+            target_user_id=target_user_id,
+            can_release=can_release,
+            actor_id=actor.user_id,
+            conn=shared_conn,
+        )
+        if dj_id is not None:
+            dj_user = User.objects.select_for_update().filter(id=dj_id).first()
+            if dj_user is not None:
+                perm = _release_permission()
+                if can_release:
+                    dj_user.user_permissions.add(perm)
+                else:
+                    dj_user.user_permissions.remove(perm)
 
 
 def load_request_actor(django_user: Any, db_url: str | None = None) -> ActorContext:

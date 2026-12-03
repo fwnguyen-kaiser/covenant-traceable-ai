@@ -1006,7 +1006,14 @@ def test_intake_node_recovers_on_model_runtime_errors_and_strips_internal_curren
     import pytest
     from covenant_ai.graph.nodes import make_intake_node
 
-    raw = "VietCloud Ltd builds B2B SaaS in US. Doanh thu 18 tỷ đồng.\nUser clarification: FY2025 revenue $12M USD, EBITDA $2M USD."  # i18n-currency-fixture
+    raw_turn0 = "VietCloud Ltd builds B2B SaaS in US. Doanh thu 18 tỷ đồng."  # i18n-currency-fixture
+    vnd_initial = {
+        "company_name": "VietCloud Ltd",
+        "business_description": "B2B SaaS in US.",
+        "industry": Industry.APPLICATION_SOFTWARE.value,
+        "geography": "US",
+        "non_usd_currency_detected": "VND",
+    }
     valid_after_vnd = {
         "company_name": "VietCloud Ltd",
         "business_description": "B2B SaaS in US.",
@@ -1017,9 +1024,14 @@ def test_intake_node_recovers_on_model_runtime_errors_and_strips_internal_curren
         "ebitda_period": "FY",
         "target_fiscal_year": 2025,
     }
-    clean_llm = FakeLLMClient({"intake_extract": valid_after_vnd})
+    clean_llm = FakeLLMClient({"intake_extract": [vnd_initial, valid_after_vnd]})
     app_clean = create_valuation_graph(FakeProvider(FIXTURE), checkpointer=MemorySaver(), llm_client=clean_llm)
-    s_clean = app_clean.invoke({"raw_input": raw}, config={"configurable": {"thread_id": "strip-internal-cur"}})
+    s0 = app_clean.invoke({"raw_input": raw_turn0}, config={"configurable": {"thread_id": "strip-internal-cur"}})
+    assert s0["__interrupt__"][0].value["action"] == "intake_clarify"
+    s_clean = app_clean.invoke(
+        Command(resume="FY2025 revenue $12M USD, EBITDA $2M USD."),
+        config={"configurable": {"thread_id": "strip-internal-cur"}},
+    )
     assert s_clean["__interrupt__"][0].value["action"] == "confirm_industry"
     assert "_currency_evidence" not in s_clean["intake_answers"]
 

@@ -20,7 +20,99 @@ function makeKpiCard(labelText, valueText, subText) {
   return card;
 }
 
-function decisions(pkt, runId, identity) {
+function renderClientDeliverable(pkt, runId, clientPreview, identity) {
+  const box = document.getElementById("client-deliverable-box");
+  if (!box) return;
+  if (!clientPreview) {
+    box.hidden = true;
+    return;
+  }
+  const { edit, review, release } = document.body.dataset;
+  const meta = document.getElementById("client-deliverable-meta");
+  const actions = document.getElementById("client-deliverable-actions");
+  const mdEl = document.getElementById("client-preview-md");
+  actions.replaceChildren();
+  meta.textContent = [
+    `v${clientPreview.client_version}`,
+    clientPreview.renderer_version,
+    String(clientPreview.status || "draft").replaceAll("_", " ").toUpperCase(),
+    String(clientPreview.content_hash || "").slice(0, 19),
+  ].filter(Boolean).join(" · ");
+  renderSafeMarkdown(mdEl, clientPreview.content_md || "");
+
+  async function applyClientAction(payload) {
+    actions.inert = true;
+    showError("decision-error", "");
+    try {
+      await apiFetch(`/api/runs/${runId}/client-review`, {
+        method: "POST",
+        body: JSON.stringify({
+          digest: pkt.digest,
+          client_version: clientPreview.client_version,
+          client_content_hash: clientPreview.content_hash,
+          ...payload,
+        }),
+      });
+      location.reload();
+    } catch (err) {
+      actions.inert = false;
+      showError("decision-error", err.message);
+    }
+  }
+
+  if (pkt.review_status === "released" && clientPreview.needs_client_review) {
+    meta.textContent += " · Fresh client review required before download";
+    const cStatus = clientPreview.status;
+    if (edit === "yes" && ["outdated", "unreviewed_legacy", "changes_requested", "draft"].includes(cStatus)) {
+      const btn = element("button", "Submit client version");
+      btn.onclick = () => applyClientAction({ action: "submit" });
+      actions.append(btn);
+    }
+    if (review === "yes" && cStatus === "submitted") {
+      const label = element("label", "Client review comment (required for changes)");
+      const comment = element("textarea");
+      label.append(comment);
+      const approve = element("button", "Approve client deliverable");
+      const revise = element("button", "Request client changes", "btn-secondary");
+      approve.onclick = () => applyClientAction({ action: "approve", comment: comment.value.trim() });
+      revise.onclick = () => {
+        if (!comment.value.trim()) {
+          showError("decision-error", "Provide a comment explaining requested client deliverable changes.");
+          comment.focus();
+          return;
+        }
+        applyClientAction({ action: "request_changes", comment: comment.value.trim() });
+      };
+      actions.append(label, approve, revise);
+    }
+    if (release === "yes" && cStatus === "reviewed") {
+      const btn = element("button", "Release client deliverable");
+      const ack = element("input");
+      if (pkt.audit_verdict === "warn") {
+        btn.disabled = true;
+        ack.type = "checkbox";
+        const label = element("label", "", "check");
+        label.append(ack, "I acknowledge the audit findings for this client deliverable.");
+        actions.append(label);
+        ack.onchange = () => { btn.disabled = !ack.checked; };
+      }
+      btn.onclick = async () => {
+        if (await confirmAction("Release client deliverable?", identity, "Confirm client release")) {
+          applyClientAction({ action: "release", acknowledge_warnings: ack.checked });
+        }
+      };
+      actions.append(btn);
+    }
+  } else if (release === "yes" && pkt.review_status === "released" && clientPreview.can_download) {
+    const dl = element("a", "Download client report (.md)", "btn");
+    dl.href = `/api/runs/${runId}/client-report`;
+    dl.id = "btn-download-client-report";
+    actions.append(dl);
+  }
+  box.hidden = false;
+}
+
+function decisions(pkt, runId, identity, clientPreview) {
   const actions = document.getElementById("report-actions");
   const heading = document.getElementById("decision-heading");
   const status = pkt.review_status;
@@ -40,7 +132,15 @@ function decisions(pkt, runId, identity) {
     showError("decision-error", "");
     try {
       await apiFetch("/api/runs/" + runId + "/" + action, {
-        method: "POST", body: JSON.stringify({ digest: pkt.digest, ...body }),
+        method: "POST",
+        body: JSON.stringify({
+          digest: pkt.digest,
+          ...(clientPreview ? {
+            client_version: clientPreview.client_version,
+            client_content_hash: clientPreview.content_hash,
+          } : {}),
+          ...body,
+        }),
       });
       location.reload();
     } catch (err) {
@@ -116,6 +216,12 @@ function decisions(pkt, runId, identity) {
 
 export async function renderReportCanvas(runId) {
   const pkt = await apiFetch("/api/runs/" + runId + "/report");
+  let clientPreview = null;
+  try {
+    clientPreview = await apiFetch("/api/runs/" + runId + "/client-preview");
+  } catch {
+    clientPreview = null;
+  }
   const card = document.getElementById("report-card");
   const profile = pkt.company_profile || {};
   const name = profile.company_name || "Unnamed target";
@@ -230,8 +336,8 @@ export async function renderReportCanvas(runId) {
     exportsEl.appendChild(a);
   });
 
-  document.getElementById("export-title").textContent =
-    pkt.review_status === "released" ? "Client exports" : "Internal exports only";
-  decisions(pkt, runId, identity);
+  document.getElementById("export-title").textContent = "Internal exports only";
+  decisions(pkt, runId, identity, clientPreview);
+  renderClientDeliverable(pkt, runId, clientPreview, identity);
   card.hidden = false;
 }

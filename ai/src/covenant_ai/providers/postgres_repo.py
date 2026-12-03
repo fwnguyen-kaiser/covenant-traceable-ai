@@ -131,6 +131,49 @@ def verify_stored_packet_hmac(
     return "digest_only_unkeyed"
 
 
+def compute_client_report_hmac(
+    run_id: UUID | str,
+    packet_digest: str,
+    client_version: int,
+    content_hash: str,
+    key: bytes,
+) -> str:
+    """Compute an authenticated HMAC over the frozen client report version and byte hash."""
+    msg = (
+        f"covenant-client-report-v1:{run_id}:{packet_digest}:"
+        f"v{int(client_version)}:{content_hash}"
+    ).encode("utf-8")
+    return "hmac-sha256:" + hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_client_report_hmac(
+    run_id: UUID | str,
+    packet_digest: str,
+    client_version: int,
+    content_hash: str,
+    stored_hmac: str | None,
+    *,
+    key: bytes | None = None,
+    require_verified: bool = False,
+) -> str:
+    """Verify client report HMAC signature; raise ValueError on tamper or missing key/MAC."""
+    signing_key = key if key is not None else resolve_packet_signing_key()
+    if stored_hmac:
+        if signing_key is None:
+            if require_verified:
+                raise ValueError("Client report integrity verification failed: signing key is unavailable.")
+            return "unverified_missing_key"
+        expected = compute_client_report_hmac(
+            run_id, packet_digest, client_version, content_hash, signing_key
+        )
+        if not hmac.compare_digest(stored_hmac, expected):
+            raise ValueError("Client report integrity verification failed: HMAC signature mismatch.")
+        return "verified_hmac_sha256"
+    if signing_key is not None:
+        raise ValueError("Client report integrity verification failed: expected HMAC signature is missing.")
+    return "digest_only_unkeyed"
+
+
 def make_review_packet(run_id: UUID, state: dict) -> dict:
     keys = ("valuation", "company_profile", "selected_peers", "peer_screening_results", "failed_peers",
             "audit_verdict", "audit_findings", "audit_fallback_used", "explain_mode", "prompt_version",

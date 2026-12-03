@@ -38,11 +38,13 @@ Correct extraction highlights:
 """
 
 
-def _sanitize_untrusted_text(raw_input: str) -> str:
-    """Neutralize control chars and XML tag breakouts inside untrusted user text."""
-    cleaned = "".join(ch for ch in raw_input if ch in "\n\t" or ord(ch) >= 32)
+def _sanitize_untrusted_text(raw_input: str, *, max_len: int = 8000) -> str:
+    """Neutralize control chars, XML tag breakouts, and cap length of untrusted user text."""
+    cleaned = "".join(ch for ch in raw_input[:max_len] if ch in "\n\t" or ord(ch) >= 32)
     cleaned = cleaned.replace("</untrusted_user_input>", "< /untrusted_user_input >")
     cleaned = cleaned.replace("<untrusted_user_input>", "< untrusted_user_input >")
+    cleaned = cleaned.replace("</turn>", "< /turn >")
+    cleaned = cleaned.replace("<turn", "< turn")
     return cleaned.strip()
 
 
@@ -65,8 +67,10 @@ def build_intake_user_prompt(
     raw_input: str,
     existing_answers: dict[str, Any] | None = None,
     locked_overrides: dict[str, Any] | None = None,
+    *,
+    intake_turns: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Assemble cache-ready intake prompt with taxonomy prefix first, fenced user input, and closing task."""
+    """Assemble cache-ready intake prompt with taxonomy prefix first, fenced user turns, and closing task."""
     variable_blocks: list[str] = []
     if locked_overrides:
         variable_blocks.append(f"LOCKED USER OVERRIDES (DO NOT CHANGE):\n{locked_overrides}")
@@ -78,12 +82,26 @@ def build_intake_user_prompt(
         }
         if known:
             variable_blocks.append(f"PRIOR EXTRACTED DRAFT (UPDATE IF USER CLARIFICATION SUPERSEDES):\n{known}")
-    safe_raw = _sanitize_untrusted_text(raw_input)
-    variable_blocks.append(
-        "RAW USER INPUT:\n<untrusted_user_input>\n"
-        f"{safe_raw}\n"
-        "</untrusted_user_input>"
-    )
+    if intake_turns:
+        ordered = sorted(intake_turns, key=lambda t: int(t.get("turn_index", 0)))
+        rendered_turns = "\n".join(
+            f'<turn index="{int(t.get("turn_index", idx))}" source="{_sanitize_untrusted_text(str(t.get("source") or "user"), max_len=40)}">\n'
+            f'{_sanitize_untrusted_text(str(t.get("text") or ""), max_len=6000)}\n'
+            "</turn>"
+            for idx, t in enumerate(ordered)
+        )
+        variable_blocks.append(
+            "RAW USER INPUT:\n<untrusted_user_input>\n"
+            f"{rendered_turns}\n"
+            "</untrusted_user_input>"
+        )
+    else:
+        safe_raw = _sanitize_untrusted_text(raw_input)
+        variable_blocks.append(
+            "RAW USER INPUT:\n<untrusted_user_input>\n"
+            f"{safe_raw}\n"
+            "</untrusted_user_input>"
+        )
     variable_blocks.append(
         "<task>\n"
         "Extract structured IntakeExtractionResponse fields strictly from the fenced user text above. Leave omitted optional "

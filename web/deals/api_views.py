@@ -254,6 +254,12 @@ def api_run_detail(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> 
     return JsonResponse(chat.get_run_chat_state(actor, run_id))
 
 
+@api_view(["POST"])
+def api_run_recover(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
+    chat = AgentChatService(_db_url(), auto_migrate=False)
+    return JsonResponse(chat.recover_run(actor, run_id))
+
+
 @api_view(["GET", "POST"])
 def api_run_messages(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
     chat = AgentChatService(_db_url(), auto_migrate=False)
@@ -301,15 +307,35 @@ def api_run_submit(request: HttpRequest, actor: ActorContext, run_id: UUID) -> J
     return JsonResponse(pkt)
 
 
+def _parse_client_binding(data: dict[str, Any]) -> tuple[int | None, str | None]:
+    raw_ver = data.get("client_version")
+    if raw_ver is not None:
+        if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver < 1:
+            raise ValidationAppError(
+                "Invalid client_version.",
+                field_errors={"client_version": "Provide a positive integer client_version."},
+            )
+    raw_hash = data.get("client_content_hash")
+    if raw_hash is not None and not isinstance(raw_hash, str):
+        raise ValidationAppError(
+            "Invalid client_content_hash.",
+            field_errors={"client_content_hash": "Provide a string client_content_hash."},
+        )
+    return raw_ver, (raw_hash.strip() if isinstance(raw_hash, str) and raw_hash.strip() else None)
+
+
 @api_view(["POST"])
 def api_run_request_changes(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
     data = _parse_json(request)
+    c_ver, c_hash = _parse_client_binding(data)
     pkt = ReviewService(_repo()).review_decision(
         actor,
         run_id,
         digest=str(data.get("digest") or ""),
         approved=False,
         comment=str(data.get("comment") or ""),
+        client_version=c_ver,
+        client_content_hash=c_hash,
     )
     return JsonResponse(pkt)
 
@@ -317,12 +343,15 @@ def api_run_request_changes(request: HttpRequest, actor: ActorContext, run_id: U
 @api_view(["POST"])
 def api_run_review(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
     data = _parse_json(request)
+    c_ver, c_hash = _parse_client_binding(data)
     pkt = ReviewService(_repo()).review_decision(
         actor,
         run_id,
         digest=str(data.get("digest") or ""),
         approved=True,
         comment=data.get("comment"),
+        client_version=c_ver,
+        client_content_hash=c_hash,
     )
     return JsonResponse(pkt)
 
@@ -330,13 +359,92 @@ def api_run_review(request: HttpRequest, actor: ActorContext, run_id: UUID) -> J
 @api_view(["POST"])
 def api_run_release(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
     data = _parse_json(request)
+    c_ver, c_hash = _parse_client_binding(data)
     pkt = ReviewService(_repo()).release_report(
         actor,
         run_id,
         digest=str(data.get("digest") or ""),
         acknowledge_warnings=data.get("acknowledge_warnings") is True,
+        client_version=c_ver,
+        client_content_hash=c_hash,
     )
     return JsonResponse(pkt)
+
+
+@api_view(["GET"])
+def api_run_client_preview(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
+    preview = ReviewService(_repo()).get_client_report_preview(actor, run_id)
+    resp = JsonResponse(preview)
+    resp["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
+    resp["Pragma"] = "no-cache"
+    return resp
+
+
+@api_view(["POST"])
+def api_run_client_review(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
+    data = _parse_json(request)
+    action = str(data.get("action") or "").strip().lower()
+    c_ver, c_hash = _parse_client_binding(data)
+    svc = ReviewService(_repo())
+    if action == "submit":
+        result = svc.submit_client_report_version(
+            actor,
+            run_id,
+            expected_digest=data.get("digest") if isinstance(data.get("digest"), str) else None,
+        )
+    elif action in {"review", "approve", "request_changes", "request-changes"}:
+        if "approved" in data and not isinstance(data.get("approved"), bool):
+            raise ValidationAppError(
+                "Invalid approved flag.",
+                field_errors={"approved": "Boolean true or false is required."},
+            )
+        if action == "review":
+            if "approved" not in data:
+                raise ValidationAppError(
+                    "Missing approved boolean for review action.",
+                    field_errors={"approved": "Boolean true or false is required."},
+                )
+            approved = bool(data["approved"])
+        else:
+            approved = action == "approve"
+        result = svc.review_client_report_version(
+            actor,
+            run_id,
+            digest=str(data.get("digest") or ""),
+            approved=approved,
+            comment=str(data.get("comment") or "") if data.get("comment") is not None else None,
+            client_version=c_ver,
+            client_content_hash=c_hash,
+        )
+    elif action == "release":
+        result = svc.release_client_report_version(
+            actor,
+            run_id,
+            digest=str(data.get("digest") or ""),
+            client_version=c_ver,
+            client_content_hash=c_hash,
+            acknowledge_warnings=data.get("acknowledge_warnings") is True,
+        )
+    else:
+        raise ValidationAppError(
+            "Unsupported client-review action; use submit, approve, request_changes, or release.",
+            field_errors={"action": "Invalid client-review action."},
+        )
+    return JsonResponse(result)
+
+
+@api_view(["GET"])
+def api_run_client_report(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> HttpResponse:
+    artifact = ReviewService(_repo()).download_client_report(actor, run_id)
+    resp = HttpResponse(artifact["content_md"], content_type="text/markdown; charset=utf-8")
+    resp["Content-Disposition"] = f'attachment; filename="{artifact["filename"]}"'
+    resp["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
+    resp["Pragma"] = "no-cache"
+    resp["Expires"] = "0"
+    resp["X-Content-Type-Options"] = "nosniff"
+    resp["X-Client-Report-Hash"] = artifact["content_hash"]
+    resp["X-Client-Report-Version"] = str(artifact["client_version"])
+    return resp
 
 
 @api_view(["GET"])
@@ -391,12 +499,18 @@ def api_admin_users(request: HttpRequest, actor: ActorContext) -> JsonResponse:
 def api_admin_user_update(request: HttpRequest, actor: ActorContext, user_id: UUID) -> JsonResponse:
     AuthorizationService(_db_url()).require_admin_metadata(actor)
     data = _parse_json(request)
+    role = data.get("role")
+    is_active = data.get("is_active")
+    if role is not None and not isinstance(role, str):
+        raise ValidationAppError("role must be a string.", field_errors={"role": "Choose analyst, reviewer, or admin."})
+    if "is_active" in data and is_active is not None and not isinstance(is_active, bool):
+        raise ValidationAppError("is_active must be a JSON boolean.", field_errors={"is_active": "Boolean required."})
     # Explicitly ignore can_release_report on general user edits.
     updated = update_user_role_and_status(
         target_user_id=user_id,
         actor=actor,
-        role=data.get("role"),
-        is_active=data.get("is_active"),
+        role=role,
+        is_active=is_active,
         db_url=_db_url(),
     )
     return JsonResponse(updated)
@@ -422,7 +536,10 @@ def api_admin_user_release_permission(
 @api_view(["GET"])
 def api_admin_cases(request: HttpRequest, actor: ActorContext) -> JsonResponse:
     AuthorizationService(_db_url()).require_admin_metadata(actor)
-    only_unowned = request.GET.get("unowned") in {"1", "true", "yes"}
+    raw_unowned = request.GET.get("unowned")
+    if raw_unowned is not None and raw_unowned.lower() not in {"", "1", "true", "yes", "0", "false", "no"}:
+        raise ValidationAppError("Invalid unowned filter value.", field_errors={"unowned": "Use true or false."})
+    only_unowned = (raw_unowned or "").lower() in {"1", "true", "yes"}
     return JsonResponse({"cases": AdminIdentityService(_db_url()).list_admin_cases(only_unowned=only_unowned)})
 
 
@@ -433,13 +550,22 @@ def api_admin_case_assign(request: HttpRequest, actor: ActorContext, case_id: UU
     try:
         target_uid = UUID(str(data.get("user_id") or ""))
     except ValueError as exc:
-        raise ValidationAppError("Valid user_id UUID required.") from exc
+        raise ValidationAppError("Valid user_id UUID required.", field_errors={"user_id": "Valid UUID required."}) from exc
+    raw_role = data.get("role")
+    if not isinstance(raw_role, str) or not raw_role.strip():
+        raise ValidationAppError("role is required.", field_errors={"role": "Choose analyst, reviewer, or release_admin."})
+    raw_owner_flag = data.get("set_owner_if_unowned", False)
+    if not isinstance(raw_owner_flag, bool):
+        raise ValidationAppError(
+            "set_owner_if_unowned must be a JSON boolean.",
+            field_errors={"set_owner_if_unowned": "Boolean required."},
+        )
     AdminIdentityService(_db_url()).assign_case_member(
         case_id=case_id,
         user_id=target_uid,
-        role=str(data.get("role") or ""),
+        role=raw_role.strip(),
         actor_id=actor.user_id,
-        set_owner_if_unowned=bool(data.get("set_owner_if_unowned", False)),
+        set_owner_if_unowned=raw_owner_flag,
     )
     return JsonResponse({"ok": True})
 

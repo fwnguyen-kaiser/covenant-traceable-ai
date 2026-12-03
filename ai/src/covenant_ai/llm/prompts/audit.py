@@ -30,8 +30,8 @@ AUDIT_CHECKLIST_PREFIX = "\n".join([
 ])
 
 
-def _sanitize_draft_commentary(text: str) -> str:
-    cleaned = "".join(ch for ch in str(text) if ch in "\n\t" or ord(ch) >= 32)
+def _sanitize_draft_commentary(text: str, *, max_len: int = 8000) -> str:
+    cleaned = "".join(ch for ch in str(text)[:max_len] if ch in "\n\t" or ord(ch) >= 32)
     cleaned = cleaned.replace("</untrusted_draft_commentary>", "< /untrusted_draft_commentary >")
     cleaned = cleaned.replace("<untrusted_draft_commentary>", "< untrusted_draft_commentary >")
     return cleaned.strip()

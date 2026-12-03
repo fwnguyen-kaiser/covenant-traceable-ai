@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from covenant_ai.domain.models import AuditVerdict
-from covenant_ai.llm.client import LLMClient, require_local_client
+from covenant_ai.llm.client import LLMClient, require_local_client, require_synthetic_eval_client
 from covenant_ai.llm.fact_pack import FACT_PATTERN, RISK_TOPIC_TO_CODE, LockedFactPack
 from covenant_ai.llm.narrative_agent import parse_section_templates
 from covenant_ai.llm.prompts import AUDIT_SYSTEM_PROMPT, build_audit_user_prompt
@@ -498,6 +498,7 @@ def audit_narrative(
     fact_pack: LockedFactPack,
     unknown_keys: list[str],
     state: ValuationState,
+    allow_synthetic_benchmark: bool = False,
     trace_id: str | None = None,
 ) -> tuple[AuditVerdict, list[AuditFinding]]:
     """Verify drafted IB commentary using Tier-1 per-claim deterministic gates and Tier-2 fast semantic audit."""
@@ -509,7 +510,10 @@ def audit_narrative(
     if client is not None and rendered_md.strip():
         prompt = build_audit_user_prompt(fact_pack, rendered_md)
         try:
-            require_local_client(client)
+            if allow_synthetic_benchmark:
+                require_synthetic_eval_client(client)
+            else:
+                require_local_client(client)
             sem = client.generate_structured(
                 prompt=prompt,
                 system_prompt=AUDIT_SYSTEM_PROMPT,
