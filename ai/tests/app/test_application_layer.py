@@ -33,6 +33,51 @@ def _cleanup_threads_and_cases(db_url: str, threads: list[str], case_ids: list[s
         conn.commit()
 
 
+def test_legacy_profile_edit_recovers_only_evidenced_inputs():
+    repo = PostgresCaseRepository()
+    cases = CaseService(repo)
+    case = cases.create_case("Legacy Controls")
+    profile_id = uuid4()
+    try:
+        with psycopg.connect(repo.db_url) as conn:
+            conn.execute(
+                """INSERT INTO company_profiles
+                   (id, case_id, version, industry, geography, revenue, ebitda, total_debt, cash, extra)
+                   VALUES (%s, %s, 1, 'industrial_machinery', NULL, 32000000, 5000000, 0, 0, %s::jsonb)""",
+                (profile_id, case.case_id, json.dumps({"intake_answers": {"cash": "0", "minority_interest": "123.45"}})),
+            )
+        legacy = cases.get_profile_version(case.case_id, version=1)
+        assert legacy.profile.ebitda == Decimal("5000000")
+        assert legacy.intake_answers["ebitda"] is legacy.profile.reported_ebitda is None
+        assert legacy.intake_answers["total_debt"] is legacy.profile.total_debt is None
+        assert legacy.profile.cash == Decimal("0")
+        assert legacy.profile.minority_interest == Decimal("123.45")
+        assert not legacy.profile.ebitda_period and not legacy.profile.geography
+
+        schedule = {"reported_ebitda": "4800000", "non_recurring_charges": "200000"}
+        with psycopg.connect(repo.db_url) as conn:
+            conn.execute("UPDATE company_profiles SET extra = extra || %s::jsonb WHERE id = %s",
+                         (json.dumps({"adjustment_schedule": schedule}), profile_id))
+        saved = cases.add_profile_version(
+            case.case_id, {"business_description": "Industrial controls", "ebitda_period": "FY", "geography": "US"},
+            partial_update=True, expected_version=1,
+        )
+        assert saved.version == 2
+        assert saved.profile.reported_ebitda == Decimal("4800000")
+        assert saved.profile.adjustment_schedule.total_adjustments == Decimal("200000")
+        assert saved.profile.ebitda == Decimal("5000000")
+        assert saved.profile.total_debt is None and saved.profile.cash == Decimal("0")
+        # Programmatic profiles can have a saved bridge without a web intake document.
+        bridge_profile = saved.profile.model_copy(update={"preferred_equity": Decimal("50000.01")})
+        _, bridge_id = repo.create_case_and_profile(bridge_profile, case_id=case.case_id)
+        bridge = cases.get_profile_version(case.case_id, profile_id=bridge_id)
+        assert bridge.profile.preferred_equity == Decimal("50000.01")
+        assert bridge.intake_answers["preferred_equity"] == "50000.01"
+        assert bridge.profile.cash == Decimal("0") and bridge.profile.total_debt is None
+    finally:
+        _cleanup_threads_and_cases(repo.db_url, [], [str(case.case_id)])
+
+
 def test_app_runner_and_cli_parity_plus_second_run_isolation(tmp_path):
     """P1 verification:
     - CLI flow and ValuationRunnerService produce identical EV/equity, sources, and digest inputs.

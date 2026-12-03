@@ -80,16 +80,12 @@ def case_list_view(request: HttpRequest) -> HttpResponse:
         status_filter = ""
     cases = svc.list_cases(actor, search=q or None, status_filter=status_filter or None)
     industries = [(ind.value, ind.value.replace("_", " ").title()) for ind in Industry]
-    active_count = sum(1 for c in cases if c.status == "active")
-    archived_count = sum(1 for c in cases if c.status == "archived")
     return render(
         request,
         "deals/case_list.html",
         {
             "actor": actor,
             "cases": cases,
-            "active_count": active_count,
-            "archived_count": archived_count,
             "nav_active": "cases",
             "q": q,
             "status_filter": request.GET.get("status") or "active",
@@ -116,6 +112,22 @@ def case_detail_view(request: HttpRequest, case_id: UUID) -> HttpResponse:
 
     industries = [(ind.value, ind.value.replace("_", " ").title()) for ind in Industry]
     selected_run_id = request.GET.get("run_id") or (runs[0]["run_id"] if runs else "")
+    selected = next((r for r in runs if r["run_id"] == selected_run_id), None)
+    if selected_run_id and selected is None:
+        return HttpResponseNotFound("Run not found.")
+    active = case_rec.status == "active"
+
+    def allowed(check):
+        try:
+            check(actor, case_id)
+            return True
+        except ForbiddenActionError:
+            return False
+
+    authz = svc.authz
+    run_profile = next(
+        (p for p in profiles if selected and p.version == selected["profile_version"]), None
+    )
     return render(
         request,
         "deals/case_detail.html",
@@ -127,6 +139,13 @@ def case_detail_view(request: HttpRequest, case_id: UUID) -> HttpResponse:
             "latest_profile": case_rec.latest_profile,
             "runs": runs,
             "selected_run_id": selected_run_id,
+            "selected": selected,
+            "run_profile": run_profile,
+            "can_edit": active and allowed(authz.require_can_mutate_case_analysis),
+            "can_review": active and allowed(authz.require_can_review_report),
+            "can_release": active and actor.can_release_report and allowed(authz.require_can_release_report),
+            "can_archive": allowed(authz.require_can_archive_or_restore),
+            "can_delete": active and not runs and allowed(authz.require_can_hard_delete),
             "industries": industries,
         },
     )

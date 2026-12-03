@@ -232,7 +232,10 @@ def api_case_runs(request: HttpRequest, actor: ActorContext, case_id: UUID) -> J
     data = _parse_json(request)
     overrides = data.get("intake_answers") if isinstance(data.get("intake_answers"), dict) else None
     chat = AgentChatService(_db_url(), auto_migrate=False)
-    state = chat.start_run_for_case(actor, case_id, intake_overrides=overrides)
+    version = data.get("base_version")
+    if version is not None and type(version) is not int:
+        raise ValidationAppError("base_version must be an integer.")
+    state = chat.start_run_for_case(actor, case_id, intake_overrides=overrides, expected_version=version)
     return JsonResponse(state, status=201)
 
 
@@ -282,8 +285,10 @@ def api_run_report(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> 
 
 
 @api_view(["POST"])
-def api_run_submit(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
-    pkt = ReviewService(_repo()).submit_for_review(actor, run_id)
+def api_run_submit(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
+    pkt = ReviewService(_repo()).submit_for_review(
+        actor, run_id, expected_digest=_parse_json(request).get("digest"),
+    )
     return JsonResponse(pkt)
 
 
@@ -320,7 +325,7 @@ def api_run_release(request: HttpRequest, actor: ActorContext, run_id: UUID) -> 
         actor,
         run_id,
         digest=str(data.get("digest") or ""),
-        acknowledge_warnings=bool(data.get("acknowledge_warnings", False)),
+        acknowledge_warnings=data.get("acknowledge_warnings") is True,
     )
     return JsonResponse(pkt)
 
@@ -394,7 +399,7 @@ def api_admin_user_release_permission(
 ) -> JsonResponse:
     AuthorizationService(_db_url()).require_admin_metadata(actor)
     data = _parse_json(request)
-    if "can_release_report" not in data:
+    if not isinstance(data.get("can_release_report"), bool):
         raise ValidationAppError("can_release_report boolean is required.")
     set_user_release_capability(
         target_user_id=user_id,

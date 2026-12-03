@@ -1,6 +1,6 @@
 # Architecture
 
-> Monorepo split cleanly across **pure domain math**, **durable LangGraph orchestration**, a **shared application layer**, **SEC EDGAR/PostgreSQL market ingestion**, and the **Midnight Ledger Django workspace**.
+> The Django workspace and CLI share the same application services, durable LangGraph workflow and financial domain. PostgreSQL stores the data used by each run and the packet reviewed for release.
 
 [Product](./product.md) | [Reference](./reference.md) | [Ops](./ops.md) | [Eval & QA](./eval.md) | [Integrity Spec](./financial-data-integrity.md) | [ERD](./covenant-erd.mmd)
 
@@ -11,7 +11,7 @@
 
 ```mermaid
 flowchart TB
-  UI["Midnight Ledger Web UI (web/deals/static + templates)"] --> API["Django Views & JSON API (web/deals/ui_views.py, api_views.py)"]
+  UI["Case workspace (Django templates and ES modules)"] --> API["Django Views & JSON API (web/deals/ui_views.py, api_views.py)"]
   CLI["Terminal Adapter (covenant_ai.cli)"] --> APP["Shared Application Layer (covenant_ai.app)"]
   API --> APP
   APP --> GRAPH["LangGraph 13-Node StateGraph (covenant_ai.graph)"]
@@ -32,7 +32,7 @@ flowchart TB
 | **1:1 User Linking (`django_user_id`)** | Django `auth_user` links cleanly to `public.users(id UUID)` without breaking legacy `owner_id` / `actor_id` foreign keys; unverified legacy users remain blocked until explicit activation. |
 | **Two Persistence Planes** | **LangGraph checkpoints** (`PostgresSaver` + `COVENANT_MSGPACK_ALLOWLIST`) track execution resumption; **frozen `review_packet` JSONB** (`SHA-256` + optional external `COVENANT_PACKET_SIGNING_KEY` HMAC-SHA256) + hash-chained **`report_review_events`** + **`run_commands`** preserve immutable snapshot provenance (`origin_id`). Note: plain SHA-256 without an external signing key cannot detect tampering by a privileged DB writer. |
 | **Local-First LLM Guard (`FIN-01`)** | `build_default_llm_client()` always returns `None`, keeping default execution offline. `require_local_client()` enforces `local_only=True` (`LocalShowcaseLLMClient` / `FakeLLMClient`) and rejects remote clients such as `GeminiClient` (`local_only=False`) so confidential M&A deal inputs are never transmitted externally by default. |
-| **Same-Origin Midnight Ledger UI** | Vanilla ES modules + CSS token sheets (no bundler build step), `Dark` / `Light` theme toggle, custom SVG Valuation Football Field & Cohort Bar Chart (`charts.js`), 5-stage progress trace strip, and frozen pitchbook canvas. |
+| **Same-origin case workspace** | Django renders the case, run and available actions. ES modules handle the pending question and frozen report using the same services as the API. The URL identifies the run across refresh and browser history. |
 
 ## LangGraph Workflow (`graph/workflow.py`)
 
@@ -80,5 +80,11 @@ flowchart TD
 | :--- | :--- |
 | **Views & Auth** | `ui_views.py` (Django SSR pages), `api_views.py` (REST handlers), `auth_service.py` (RBAC actor resolution + activation), `management/commands/seed_demo.py`. |
 | **Templates** | `templates/deals/{base,login,case_list,case_detail,review_queue,admin_console}.html`. |
-| **Midnight Ledger Styles** | `static/deals/styles/{tokens,layout,components}.css` + `static/deals/app.css`. |
+| **Workspace styles** | `static/deals/styles/{tokens,layout,components}.css` + `static/deals/app.css`. |
 | **Vanilla ES Modules** | `static/deals/app.js` + `static/deals/modules/{api,theme,markdown,charts,chat-studio,report-canvas}.js`. |
+
+### Workspace design conventions
+
+Use the semantic colors, type and spacing in [tokens.css](../web/deals/static/deals/styles/tokens.css). Light is the initial theme. A saved dark preference applies across the workspace. The report sheet stays light. Financial tables use tabular figures, column alignment and explicit units. Compact summaries offer exact figures in the report details.
+
+Use the width available to the content to decide when a comparison can split into two panes. The workspace caps at 80 rem and comparisons split at 69 rem. Below that point the current question, evidence and confirmation follow in reading order. Use native controls for checkboxes, expandable evidence and confirmation dialogs. Keep the company, run and version visible wherever a user makes a release decision.

@@ -129,6 +129,7 @@ class AgentChatService:
         case_id: UUID,
         *,
         intake_overrides: dict[str, Any] | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         """Start a new run on an existing active case using its latest profile or supplied answers."""
         access = self.authz.require_can_mutate_case_analysis(actor, case_id)
@@ -136,6 +137,10 @@ class AgentChatService:
             raise ConflictAppError("Archived cases must be restored before starting a run.")
 
         case_rec = self.cases.get_case(case_id)
+        if expected_version is not None and (
+            not case_rec.latest_profile or case_rec.latest_profile.version != expected_version
+        ):
+            raise ConflictAppError("The profile changed. Reload and check the latest version before starting.")
         if intake_overrides is not None:
             answers = dict(intake_overrides)
             try:
@@ -147,23 +152,7 @@ class AgentChatService:
                 ) from exc
             profile_id = None
         elif case_rec.latest_profile is not None:
-            answers = dict(case_rec.latest_profile.intake_answers or {})
-            if not answers:
-                prof = case_rec.latest_profile.profile
-                answers = {
-                    "company_name": prof.company_name,
-                    "business_description": prof.business_description,
-                    "industry": prof.industry,
-                    "geography": prof.geography,
-                    "ebitda_period": prof.ebitda_period,
-                    "ebitda": str(prof.ebitda),
-                }
-                if prof.revenue is not None:
-                    answers["revenue"] = str(prof.revenue)
-                if prof.total_debt is not None:
-                    answers["total_debt"] = str(prof.total_debt)
-                if prof.cash is not None:
-                    answers["cash"] = str(prof.cash)
+            answers = dict(case_rec.latest_profile.intake_answers)
             profile_id = case_rec.latest_profile.profile_id
         else:
             raise ValidationAppError("Create or supply target profile details before starting a run.")
@@ -249,12 +238,14 @@ class AgentChatService:
 
         thread_id = str(row[5])
         status = str(row[3])
+        has_packet = bool(row[6])
         pending_dict: dict[str, Any] | None = None
         checkpoint_traces: list[dict[str, Any]] | None = None
         if status == "running" and thread_id:
             rec = self.runner.inspect_or_recover_run(thread_id, actor_id=actor.user_id)
             if rec is not None:
                 status = rec.status
+                has_packet = has_packet or rec.packet is not None
                 raw_traces = rec.state.get("trace_steps")
                 if isinstance(raw_traces, list) and raw_traces:
                     checkpoint_traces = [dict(t) for t in raw_traces if isinstance(t, dict)]
@@ -265,6 +256,11 @@ class AgentChatService:
                         "payload": rec.pending_prompt.payload,
                         "waiting_nodes": list(rec.pending_prompt.waiting_nodes),
                     }
+                    if rec.pending_prompt.action == "peer_review" and rec.state.get("peer_screening_results"):
+                        pending_dict["payload"] = {
+                            **rec.pending_prompt.payload,
+                            "peer_scores": rec.state["peer_screening_results"],
+                        }
                     for prompt, message, digest, answer in receipts:
                         if prompt == rec.pending_prompt.prompt_id:
                             # Before prompt IDs were required, some clients submitted
@@ -319,7 +315,7 @@ class AgentChatService:
             "thread_id": thread_id,
             "status": status,
             "review_status": str(row[4] or "draft"),
-            "has_packet": bool(row[6]),
+            "has_packet": has_packet,
             "review_comment": row[7],
             "started_at": row[8].isoformat() if row[8] else None,
             "finished_at": row[9].isoformat() if row[9] else None,
@@ -357,53 +353,26 @@ class AgentChatService:
         valuation_summary: dict[str, Any] | None = None
         derived_traces: list[dict[str, Any]] = []
 
+        if profile_id is not None:
+            profile = self.cases.get_profile_version(case_id, profile_id=profile_id).profile
+            schedule = profile.adjustment_schedule
+            fields = {"company_name", "industry", "ebitda_period", "revenue", "total_debt", "cash", "reported_ebitda"}
+            target_summary = {
+                **profile.model_dump(mode="json", include=fields),
+                "normalized_ebitda": str(profile.ebitda),
+                "total_adjustments": str(schedule.total_adjustments) if schedule else None,
+                "adjustment_items": [
+                    {"description": item.description, "amount": str(item.amount)}
+                    for item in schedule.line_items
+                ] if schedule else [],
+            }
+            derived_traces.append({
+                "node": "intake",
+                "status": "ok",
+                "detail": f"Profiled {profile.company_name} ({profile.ebitda_period or 'unknown period'})",
+            })
+
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
-            if profile_id is not None:
-                prof_row = conn.execute(
-                    """
-                    SELECT c.company_name, p.industry, p.revenue, p.ebitda, p.total_debt, p.cash, p.extra
-                    FROM company_profiles p
-                    JOIN cases c ON c.id = p.case_id
-                    WHERE p.id = %s;
-                    """,
-                    (str(profile_id),),
-                ).fetchone()
-            else:
-                prof_row = conn.execute(
-                    """
-                    SELECT c.company_name, p.industry, p.revenue, p.ebitda, p.total_debt, p.cash, p.extra
-                    FROM company_profiles p
-                    JOIN cases c ON c.id = p.case_id
-                    WHERE p.case_id = %s
-                    ORDER BY p.version DESC
-                    LIMIT 1;
-                    """,
-                    (str(case_id),),
-                ).fetchone()
-
-            if prof_row is not None:
-                extra = dict(prof_row[6] or {})
-                sched = extra.get("adjustment_schedule") or {}
-                rep = sched.get("reported_ebitda") if isinstance(sched, dict) else None
-                adj = sched.get("total_adjustments") if isinstance(sched, dict) else None
-                norm = prof_row[3]
-                target_summary = {
-                    "company_name": str(prof_row[0]),
-                    "industry": str(prof_row[1] or ""),
-                    "ebitda_period": str(extra.get("ebitda_period") or "FY"),
-                    "revenue": str(prof_row[2]) if prof_row[2] is not None else None,
-                    "reported_ebitda": str(rep) if rep is not None else (str(norm) if norm is not None else None),
-                    "total_adjustments": str(adj) if adj is not None else "0",
-                    "normalized_ebitda": str(norm) if norm is not None else None,
-                    "total_debt": str(prof_row[4]) if prof_row[4] is not None else None,
-                    "cash": str(prof_row[5]) if prof_row[5] is not None else None,
-                }
-                derived_traces.append({
-                    "node": "intake",
-                    "status": "ok",
-                    "detail": f"Profiled {target_summary['company_name']} ({target_summary['ebitda_period']})",
-                })
-
             peer_rows = conn.execute(
                 "SELECT ticker, status FROM peer_candidates WHERE run_id = %s ORDER BY rank_order NULLS LAST;",
                 (str(run_id),),

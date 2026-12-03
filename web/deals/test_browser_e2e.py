@@ -5,8 +5,9 @@ import os
 import threading
 from decimal import Decimal
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from uuid import uuid4
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import openpyxl
 import psycopg
@@ -21,7 +22,7 @@ from covenant_ai.providers.postgres_repo import PostgresCaseRepository
 from deals.auth_service import provision_web_user
 
 
-CHROME_CANDIDATES = (
+BROWSER_CANDIDATES = (
     Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
 )
@@ -32,19 +33,29 @@ class _QuietHandler(WSGIRequestHandler):
         return
 
 
-def _find_browser_executable() -> str | None:
-    for p in CHROME_CANDIDATES:
-        if p.is_file():
-            return str(p)
-    return None
+class _BrowserTestServer(ThreadingMixIn, WSGIServer):
+    # Chromium can open idle connections while another tab is sending a request.
+    daemon_threads = True
 
 
-def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
+def check_reflow(page):
+    viewport = page.viewport_size
+    sizes = ((320, 568), (390, 844), (768, 1024), (844, 390), (1024, 576),
+             (1199, 720), (1200, 720), (1201, 720), (1280, 720), (1281, 720),
+             (1366, 768), (1440, 900), (1920, 1080))
+    for width, height in sizes:
+        page.set_viewport_size({"width": width, "height": height})
+        excess = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+        assert excess <= 1, (page.url, width, excess)
+    page.set_viewport_size(viewport)
+
+
+@pytest.mark.parametrize(
+    "browser_exe", [path for path in BROWSER_CANDIDATES if path.is_file()],
+    ids=lambda path: path.stem if isinstance(path, Path) else "no-local-browser",
+)
+def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, browser_exe):
     playwright_mod = pytest.importorskip("playwright.sync_api")
-    browser_exe = _find_browser_executable()
-    if browser_exe is None:
-        pytest.skip("No local Chrome or Edge binary found for headless browser E2E.")
-
     candidate = (
         os.getenv("COVENANT_TEST_DATABASE_URL")
         or _read_env_var("COVENANT_TEST_DATABASE_URL")
@@ -54,7 +65,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
         raise RuntimeError("Set COVENANT_TEST_DATABASE_URL or DATABASE_URL to a '*_test' database.")
     db_url = assert_test_db_url(candidate)
     os.environ["DATABASE_URL"] = db_url
-    repo = PostgresCaseRepository(db_url=db_url)
+    PostgresCaseRepository(db_url=db_url)
     admin_svc = AdminIdentityService(db_url)
 
     tag = uuid4().hex[:8]
@@ -78,7 +89,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
     )
 
     wsgi_app = StaticFilesHandler(get_wsgi_application())
-    httpd = make_server("127.0.0.1", 0, wsgi_app, handler_class=_QuietHandler)
+    httpd = make_server("127.0.0.1", 0, wsgi_app, server_class=_BrowserTestServer, handler_class=_QuietHandler)
     port = httpd.server_address[1]
     base_url = f"http://127.0.0.1:{port}"
     server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -87,22 +98,24 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
     created_case_ids: list[str] = []
     try:
         with playwright_mod.sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=browser_exe, headless=True)
+            browser = p.chromium.launch(executable_path=str(browser_exe), headless=True)
             try:
                 # 1. Analyst Alice creates a case, saves v1, starts chat, and closes browser midway
                 ctx_a1 = browser.new_context(accept_downloads=True)
                 page_a1 = ctx_a1.new_page()
                 page_a1.goto(f"{base_url}/login/", wait_until="networkidle")
+                check_reflow(page_a1)
                 page_a1.fill("#id_email", f"alice.{tag}@e2e.local")
                 page_a1.fill("#id_password", pw)
                 page_a1.click("button[type='submit']")
                 page_a1.wait_for_url(f"{base_url}/")
 
+                page_a1.click("#new-case")
+                check_reflow(page_a1)
                 page_a1.fill("#new_company_name", f"Defense Controls {tag}")
                 page_a1.click("#create-case-form button[type='submit']")
                 page_a1.wait_for_url("**/cases/**/")
-                case_url = page_a1.url
-                case_id = case_url.rstrip("/").split("/")[-1]
+                case_id = page_a1.locator("body").get_attribute("data-case-id")
                 created_case_ids.append(case_id)
 
                 # Assign Carol (reviewer) and Dave (release_admin)
@@ -115,6 +128,8 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
 
                 # Save v1 profile via browser form (debt left blank -> unknown, cash=0)
                 page_a1.select_option("#prof_industry", "industrial_machinery")
+                page_a1.select_option("#prof_period", "FY")
+                page_a1.fill("#prof_geography", "US")
                 page_a1.fill("#prof_ebitda", "4800000")
                 page_a1.fill("#prof_revenue", "32000000")
                 page_a1.fill("#prof_debt", "")
@@ -122,11 +137,39 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
                 page_a1.fill("#prof_desc", "Precision industrial controls")
                 with page_a1.expect_navigation(wait_until="networkidle"):
                     page_a1.click("#profile-version-form button[type='submit']")
+                page_a1.wait_for_selector("#btn-start-run")
+
+                profiles = f"{base_url}/api/cases/{case_id}/profiles"
+                adjustment = {"category": "non_recurring_charges", "amount": "200000", "description": "Cleanup"}
+                token = page_a1.locator("[name=csrfmiddlewaretoken]").first.input_value()
+                v2 = page_a1.request.post(profiles, headers={"X-CSRFToken": token}, data={
+                    "base_version": 1, "partial": True,
+                    "intake_answers": {
+                        "adjustment_items": [adjustment], "preferred_equity": "50000.01",
+                        "inconsistencies": ["Check the cleanup invoice before delivery."],
+                    },
+                })
+                assert v2.status == 201, (v2.status, v2.text()[:200])
+                page_a1.reload(wait_until="networkidle")
+                assert Decimal(page_a1.input_value("#prof_ebitda")) == Decimal("4800000")
+                assert page_a1.locator("#profile-version-form button[type=submit]").is_disabled()
+                page_a1.fill("#prof_desc", "Updated industrial controls")
+                with page_a1.expect_navigation(wait_until="networkidle"):
+                    page_a1.click("#profile-version-form button[type=submit]")
+                saved = page_a1.request.get(profiles + "/3").json()
+                assert saved["intake_answers"]["adjustment_items"] == [adjustment]
+                assert saved["intake_answers"]["preferred_equity"] == "50000.01"
+                assert Decimal(saved["reported_ebitda"]) == Decimal("4800000")
+                assert Decimal(saved["ebitda"]) == Decimal("5000000")
+                check_reflow(page_a1)
+                runs = f"{base_url}/api/cases/{case_id}/runs"
+                assert page_a1.request.post(runs, headers={"X-CSRFToken": token}, data={"base_version": 2}).status == 409
 
                 # Start run -> pauses at confirm_industry
                 with page_a1.expect_navigation(wait_until="networkidle"):
                     page_a1.click("#btn-start-run")
                 page_a1.wait_for_selector("#hitl-industry")
+                assert page_a1.locator("body").get_attribute("data-version") == "3"
                 active_run_url = page_a1.url
                 ctx_a1.close()
 
@@ -142,14 +185,38 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
                 page_a2.wait_for_selector("#hitl-industry")
 
                 # Confirm industry -> peer_review
-                assert "Normalized EBITDA" in page_a2.locator("#chat-log").inner_text()
+                assert "Normalized EBITDA" in page_a2.locator("#chat-prompt-box").inner_text()
                 page_a2.click("#chat-prompt-box button[type='submit']")
                 page_a2.wait_for_selector("#hitl-peers")
+                page_a2.locator(".candidates input").first.focus()
+                check_reflow(page_a2)
+                assert page_a2.locator(".candidates input").first.evaluate("e => e === document.activeElement")
+                page_a2.get_by_text("View adjustments").click()
+                assert "200,000" in page_a2.locator("#chat-prompt-box").inner_text()
+                peers = page_a2.locator("#hitl-peers")
+                original = peers.input_value()
+                peers.fill("SAMPLE, SAMPLE")
+                assert page_a2.locator("#chat-prompt-box button[type=submit]").is_disabled()
+                page_a2.locator("[data-outside-ticker=SAMPLE]").fill("Related products")
+                peers.fill(original + ", SAMPLE")
+                assert page_a2.locator("[data-outside-ticker=SAMPLE]").input_value() == "Related products"
+                peers.fill(original)
 
                 # Approve peers -> finishes draft & reveals Submit Draft button
                 page_a2.click("#chat-prompt-box button[type='submit']")
                 page_a2.wait_for_selector("#report-card", state="visible")
                 assert "DRAFT" in page_a2.locator("#report-meta").inner_text().upper()
+                check_reflow(page_a2)
+                run_id = page_a2.input_value("#run-selector")
+                packet = page_a2.request.get(f"{base_url}/api/runs/{run_id}/report").json()
+                assert packet["valuation"]["target_equity_bridge"]["preferred_equity"] == "50000.01"
+                assert packet["audit_verdict"] == "warn"
+                stale = page_a2.request.post(
+                    f"{base_url}/api/runs/{run_id}/submit",
+                    headers={"X-CSRFToken": page_a2.input_value("[name=csrfmiddlewaretoken]")},
+                    data={"digest": "stale"},
+                )
+                assert stale.status == 409
                 page_a2.click("#report-actions button")
                 page_a2.wait_for_function(
                     "() => document.querySelector('#report-meta').textContent.includes('SUBMITTED')"
@@ -168,7 +235,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
                 assert resp_bob is not None and resp_bob.status == 404
                 ctx_b.close()
 
-                # 3. Reviewer Carol reviews & marks Reviewed on /reviews/
+                # 3. Decisions belong to the frozen report opened from the assigned queue.
                 ctx_c = browser.new_context()
                 page_c = ctx_c.new_page()
                 page_c.goto(f"{base_url}/login/", wait_until="networkidle")
@@ -177,8 +244,12 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
                 page_c.click("button[type='submit']")
                 page_c.wait_for_url(f"{base_url}/")
                 page_c.goto(f"{base_url}/reviews/", wait_until="networkidle")
+                check_reflow(page_c)
+                page_c.get_by_role("link", name="Open report", exact=False).first.click()
+                page_c.wait_for_selector("#report-card")
+                assert page_c.locator("#profile-version-form, #btn-start-run, #btn-archive-case").count() == 0
                 with page_c.expect_navigation(wait_until="networkidle"):
-                    page_c.locator("button:has-text('Mark Reviewed')").first.click()
+                    page_c.get_by_role("button", name="Mark reviewed").click()
                 assert "reviewed" in page_c.content().lower()
                 ctx_c.close()
 
@@ -190,13 +261,27 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
                 page_d.fill("#id_password", pw)
                 page_d.click("button[type='submit']")
                 page_d.wait_for_url(f"{base_url}/")
+                page_d.goto(f"{base_url}/admin-console/", wait_until="networkidle")
+                for section in ("users", "assignments", "audit"):
+                    page_d.click(f"[aria-controls='{section}']")
+                    assert page_d.locator(f"#{section}").is_visible()
+                    check_reflow(page_d)
                 page_d.goto(f"{base_url}/reviews/", wait_until="networkidle")
-                # Check ACK box if audit_verdict is WARN
+                page_d.get_by_role("link", name="Open report", exact=False).first.click()
+                page_d.wait_for_selector("#report-card")
+                check_reflow(page_d)
+                # A WARN packet requires an explicit acknowledgement on this version.
                 ack_boxes = page_d.locator("input[type='checkbox'][id^='ack-warn-']")
-                if ack_boxes.count() > 0:
-                    ack_boxes.first.check()
+                assert "cleanup invoice" in page_d.inner_text("#report-notices")
+                assert page_d.get_by_role("button", name="Review release").is_disabled()
+                ack_boxes.press("Space")
+                page_d.get_by_role("button", name="Review release").click()
+                assert page_d.locator("dialog").is_visible()
+                page_d.keyboard.press("Escape")
+                assert page_d.locator("dialog").is_hidden()
+                page_d.keyboard.press("Enter")
                 with page_d.expect_navigation(wait_until="networkidle"):
-                    page_d.locator("button:has-text('Release Report')").first.click()
+                    page_d.get_by_role("button", name="Confirm release").click()
 
                 with page_d.expect_download() as dl_info:
                     page_d.locator("a:has-text('Download XLSX')").first.click()
@@ -211,6 +296,38 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path):
                 assert Decimal(str(res_map["Median-Based EV"].value)) > 0
                 assert Decimal(str(res_map["EV Arithmetic Midpoint ((Low+High)/2)"].value)) > 0
                 assert wb["Sources"].max_row >= 50
+                page_a2.click("[aria-controls=profile]")
+                page_a2.click("#btn-start-run")
+                page_a2.wait_for_selector("#hitl-industry")
+                next_run = page_a2.input_value("#run-selector")
+                assert next_run != run_id
+                page_a2.select_option("#run-selector", run_id)
+                page_a2.wait_for_selector("#report-card")
+                page_a2.reload(wait_until="networkidle")
+                assert run_id in page_a2.url
+                assert "RELEASED" in page_a2.inner_text("#report-meta")
+                page_a2.go_back(wait_until="networkidle")
+                page_a2.wait_for_selector("#hitl-industry")
+                assert next_run in page_a2.url and page_a2.locator("#report-card").is_hidden()
+                # An old report can arrive after the analyst has switched to a pending run.
+                late_report = []
+                report_url = f"{base_url}/api/runs/{run_id}/report"
+                page_a2.route(report_url, lambda route: late_report.append(route), times=1)
+                with page_a2.expect_request(report_url):
+                    page_a2.select_option("#run-selector", run_id)
+                page_a2.select_option("#run-selector", next_run)
+                page_a2.wait_for_selector("#hitl-industry")
+                late_report[0].fulfill(json=packet)
+                assert page_a2.locator("body").get_attribute("data-run-id") == next_run
+                assert page_a2.locator("#report-card").is_hidden()
+                page_a2.select_option("#hitl-industry", "application_software")
+                with page_a2.expect_navigation(wait_until="networkidle"):
+                    page_a2.click("#chat-prompt-box button[type=submit]")
+                assert page_a2.locator("body").get_attribute("data-version") == "4"
+                corrected = page_a2.request.get(profiles + "/4").json()
+                assert corrected["industry"] == "application_software"
+                assert Decimal(corrected["reported_ebitda"]) == Decimal("4800000")
+                assert page_a2.request.get(f"{base_url}/cases/{case_id}/?run_id={uuid4()}").status == 404
                 ctx_d.close()
                 ctx_a2.close()
             finally:

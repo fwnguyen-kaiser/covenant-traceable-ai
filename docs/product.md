@@ -15,6 +15,13 @@
 
 Legacy local terminal runs (`management_mode = 'legacy_cli'`) remain isolated from `web_managed` cases and sign off locally via Windows SID enrollment (`ai/.covenant-reviewer`).
 
+## Using a case
+
+- **Profile** holds the editable latest version and the input history. A run keeps its own input version. Changing only a description preserves the reported amount and the adjustment schedule. Unsaved edits must be saved or discarded before starting a run.
+- **Agent** opens the current question for the selected run. The analyst can inspect signed adjustments, compare candidates, explain an outside selection and reopen an interrupted run from its URL. This browser workflow uses structured questions.
+- **Report** shows the selected run's frozen figures, sources, findings and approval history. The review and release queues link to that report. Release confirmation names the company, run, profile version and packet digest.
+- **Admin** separates user accounts, case assignments and the audit log. Global account administration and access to a particular deal have separate permission checks.
+
 ## Workflow Lifecycle
 
 1. **Profile Intake & Normalization:** Analyst supplies company details and financials (structured form or optional local natural-language prompt). Only documented `EbitdaAdjustmentSchedule` add-backs adjust `Reported EBITDA -> Normalized EBITDA`. When none are documented, exports render `$0.00 (No adjustments documented)`.
@@ -46,4 +53,4 @@ Financial institutions, REITs, pre-revenue biotech, oil & gas/mining, regulated 
 
 - Outputs represent an **indicative trading-multiple range**, never a formal fairness opinion or transaction appraisal.
 - Base multiples apply unadjusted US-GAAP peer EBITDA (`FIN-03`) and filing cover-date point-in-time market capitalization (`FIN-02`); private-company size and illiquidity discounts are flagged via size-tier disclosures rather than hard-coded.
-- The sidebar profile quick-entry UI currently exposes `Total Debt` and `Cash`; extended Equity Bridge components are accepted through domain/profile/API payloads and disclosed when omitted.
+- The Profile form edits total debt and cash. The profile API accepts additional equity bridge inputs and adjustment schedules. Their saved values are visible in the workspace and carry through edits to the basic form.

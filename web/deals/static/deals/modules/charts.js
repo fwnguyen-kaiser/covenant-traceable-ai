@@ -31,7 +31,7 @@ export function renderValuationFootballField(container, valuation) {
       low: evLow,
       mid: evMid,
       high: evHigh,
-      fill: "#1d4ed8",
+      fill: "#086451",
     });
   }
 
@@ -44,7 +44,7 @@ export function renderValuationFootballField(container, valuation) {
       low: eqLow,
       mid: eqMid,
       high: eqHigh,
-      fill: "#059669",
+      fill: "#397869",
     });
   }
 
@@ -80,12 +80,12 @@ export function renderValuationFootballField(container, valuation) {
   header.className = "card-header";
   header.style.marginBottom = "6px";
   const hTitle = document.createElement("strong");
-  hTitle.style.fontSize = "12px";
+  hTitle.style.fontSize = ".875rem";
   hTitle.textContent = "Valuation Football Field (P25–P75 & ◆ Median-Based)";
   const hScale = document.createElement("span");
   hScale.className = "tabular";
-  hScale.style.fontSize = "11px";
-  hScale.style.color = "var(--paper-muted)";
+  hScale.style.fontSize = ".875rem";
+  hScale.style.color = "var(--muted)";
   hScale.textContent = "Scale: $0 – " + formatShortUsd(maxVal);
   header.append(hTitle, hScale);
   container.appendChild(header);
@@ -190,12 +190,12 @@ export function renderPeerSpreadChart(container, valuation) {
   header.className = "card-header";
   header.style.marginBottom = "6px";
   const title = document.createElement("strong");
-  title.style.fontSize = "12px";
+  title.style.fontSize = ".875rem";
   title.textContent = "Comparable Cohort Multiples (EV / EBITDA)";
   const medTxt = document.createElement("span");
   medTxt.className = "tabular";
-  medTxt.style.fontSize = "11px";
-  medTxt.style.color = "var(--paper-muted)";
+  medTxt.style.fontSize = ".875rem";
+  medTxt.style.color = "var(--muted)";
   medTxt.textContent =
     (med !== null ? `Median: ${med.toFixed(2)}x` : "") +
     (sensMed !== null ? ` · Excl. Outliers: ${sensMed.toFixed(2)}x` : "");
@@ -242,7 +242,7 @@ export function renderPeerSpreadChart(container, valuation) {
         width: bw,
         height: 14,
         rx: 2,
-        fill: isOutlier ? "#d97706" : "#2563eb",
+        fill: isOutlier ? "#935613" : "#086451",
         opacity: 0.85,
       })
     );

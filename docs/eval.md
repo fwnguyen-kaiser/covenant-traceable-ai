@@ -42,17 +42,19 @@ $env:LANGGRAPH_CHECKPOINTER_URI = $env:COVENANT_TEST_DATABASE_URL
 
 | Scope | Location | Focus | Latest Verified Count |
 | :--- | :--- | :--- | :--- |
-| **Domain & QA Remediation** | `ai/tests/domain/` | `Decimal` amounts, GAAP bridge, R&P screening, Tukey `1.5*IQR` vs quartile bounds, excluding-outlier sensitivity, comparability/look-ahead checks, extensible equity bridge, XLSX/Markdown/JSON parity | Covered in full `ai/` (`235 passed`) |
+| **Domain & QA Remediation** | `ai/tests/domain/` | `Decimal` amounts, GAAP bridge, R&P screening, Tukey `1.5*IQR` vs quartile bounds, excluding-outlier sensitivity, comparability/look-ahead checks, extensible equity bridge, XLSX/Markdown/JSON parity | Covered in full `ai/` (`254 passed`) |
 | **Application & Provenance** | `ai/tests/app/` | `CaseService`, `authz`, `ReviewService`, `method_version` frozen-packet lineage | Covered in full `ai/` |
 | **EDGAR & Postgres Providers** | `ai/tests/providers/` | XBRL P1–P4 accounting rules (`cover-gaap-v3`), `collect`/`offline`/`replay` manifests, NYSE non-trading cover dates, Postgres repo parity | Covered in full `ai/` |
 | **LangGraph & Recovery** | `ai/tests/graph/` | 13-node graph edges, PostgresSaver crash/resume (`P1`), mock personas, real EDGAR flow | Covered in full `ai/` |
 | **LLM & Eval Harness** | `ai/tests/llm/`, `ai/tests/eval/` | Intake quote provenance, `FactPack` zero-fabrication, 2-tier audit retries, `5` offline eval probes | Covered in full `ai/` |
 | **Tools** | `ai/tests/tools/` | Adapter/calc/envelope unit checks | Covered in full `ai/` |
-| **Django Full-Stack & E2E** | `web/deals/tests.py`, `web/deals/test_browser_e2e.py` | CSRF, RBAC (`403`/`404`), optimistic locking, idempotent chat recovery, review/release, XLSX checks, live headless Chromium E2E | `4 passed` |
+| **Django Full-Stack & E2E** | `web/deals/tests.py`, `web/deals/test_browser_e2e.py` | Session and case isolation, stale writes, reported and normalized values after an edit, run history, WARN acknowledgement and released XLSX | `6 passed` on Windows with Chrome and Edge |
+
+The browser suite checks 13 viewport sizes from 320 to 1920 CSS pixels at ten points in the workflow. During workspace acceptance, Chrome also completed the decision flow with actual desktop zoom at 400% (1280 to 320 effective pixels). Physical mobile keyboards, other browser engines, assistive technology and OS scaling require separate checks.
 
 ## Pre-Release Verification Checklist
 
 1. `ai/` full pytest suite passes (`0` failures, `0` skipped assertions).
 2. `web/deals/tests.py` + `web/deals/test_browser_e2e.py` pass in headless Chromium.
-3. Midnight Ledger dark/light theme visual check produces `0` console/page errors and cleanly renders Football Field, Cohort Bar Chart (highlighting Tukey outliers only), 7-column Comps table (`Period End`, `Filing Date`, `Market Cap Date`), and Section 2 normalization disclosures.
+3. Inspect Profile, Agent and Report in both themes. Check peer selection and warning acknowledgement by keyboard. Expand charts, exact amounts and source tables. Check the decision controls and visible labels at narrow widths and large text sizes.
 4. `.githooks/pre-commit` and `.githooks/commit-msg` pass with zero English-policy violations.

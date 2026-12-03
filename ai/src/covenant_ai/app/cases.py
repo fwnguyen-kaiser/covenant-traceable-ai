@@ -18,6 +18,7 @@ from covenant_ai.app.errors import (
 )
 from covenant_ai.domain.amounts import parse_amount
 from covenant_ai.domain.intake import create_company_profile_from_intake
+from covenant_ai.domain.intake_questions import missing_required
 from covenant_ai.domain.models import CompanyProfile, EbitdaAdjustmentSchedule
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
 
@@ -27,6 +28,12 @@ NUMERIC_INTAKE_FIELDS = frozenset({
     "reported_ebitda",
     "total_debt",
     "cash",
+    "debt_like_items",
+    "lease_liabilities",
+    "preferred_equity",
+    "minority_interest",
+    "pension_liabilities",
+    "working_capital_adjustment",
     "capex",
     "owner_compensation_adjustment",
     "discretionary_expenses",
@@ -276,10 +283,19 @@ class CaseService:
             case_rec = self.get_case(case_id)
             if case_rec.latest_profile is not None:
                 base_answers = dict(case_rec.latest_profile.intake_answers)
+                if expected_version is None:
+                    expected_version = case_rec.latest_profile.version
             else:
                 base_answers = {"company_name": case_rec.company_name}
+                if expected_version is None:
+                    expected_version = 0
 
         merged_answers = validate_web_intake_payload(intake_answers, base_answers=base_answers)
+        if ("ebitda" in intake_answers and "adjustment_schedule" not in intake_answers
+                and isinstance(base_answers.get("adjustment_schedule"), dict)):
+            merged_answers["adjustment_schedule"] = {
+                **base_answers["adjustment_schedule"], "reported_ebitda": merged_answers["ebitda"],
+            }
         profile, _ = _build_validated_profile(merged_answers)
         try:
             _, profile_id = self.repo.create_case_and_profile(
@@ -574,27 +590,41 @@ def _build_validated_profile(
 def _row_to_profile_record(row: tuple[Any, ...]) -> ProfileVersionRecord:
     extra = dict(row[10] or {})
     answers = dict(extra.get("intake_answers") or {})
-    if answers and all(
-        answers.get(k) not in (None, "")
-        for k in ("company_name", "industry", "geography", "ebitda", "ebitda_period")
-    ):
+    if not missing_required(answers):
         profile, _ = create_company_profile_from_intake(answers)
     else:
-        sched_raw = extra.get("adjustment_schedule")
+        sched_raw = answers.get("adjustment_schedule") or extra.get("adjustment_schedule")
         schedule = EbitdaAdjustmentSchedule.model_validate(sched_raw) if sched_raw else None
-        profile = CompanyProfile(
-            company_name=str(row[3]),
-            industry=str(row[4] or ""),
-            geography=str(row[5] or "US"),
-            revenue=Decimal(str(row[6])) if row[6] is not None else None,
-            ebitda=Decimal(str(row[7])),
-            reported_ebitda=Decimal(str(row[7])),
-            ebitda_period=str(extra.get("ebitda_period") or "FY"),
-            total_debt=Decimal(str(row[8])) if row[8] is not None else None,
-            cash=Decimal(str(row[9])) if row[9] is not None else None,
-            business_description=str(extra.get("business_description") or ""),
-            adjustment_schedule=schedule,
+        reported = schedule.reported_ebitda if schedule else extra.get("reported_ebitda")
+        # Old database defaults wrote zero for omitted debt and cash. New
+        # programmatic profiles record explicitly supplied balances in extra.
+        legacy = {k: v for k, v in extra.items() if k not in {"intake_answers", "profile_digest"}}
+        legacy.update(
+            company_name=extra.get("company_name") or str(row[3]), industry=row[4], geography=row[5],
+            revenue=str(row[6]) if row[6] is not None else None,
+            ebitda=str(reported) if reported is not None else None,
+            total_debt=extra.get("total_debt", str(row[8]) if row[8] else None),
+            cash=extra.get("cash", str(row[9]) if row[9] else None),
         )
+        answers = {**legacy, **answers}
+
+        def amount(key: str) -> Decimal | None:
+            value = answers.get(key)
+            return None if value in (None, "") else parse_amount(value)
+
+        profile = CompanyProfile.model_validate({
+            **answers,
+            "industry": answers.get("industry") or "",
+            "geography": answers.get("geography") or "",
+            "ebitda_period": answers.get("ebitda_period") or "",
+            "business_description": answers.get("business_description"),
+            "revenue": amount("revenue"),
+            "reported_ebitda": amount("ebitda"),
+            "ebitda": Decimal(str(row[7])),
+            "total_debt": amount("total_debt"),
+            "cash": amount("cash"),
+            "adjustment_schedule": schedule,
+        })
     return ProfileVersionRecord(
         profile_id=UUID(str(row[0])),
         case_id=UUID(str(row[1])),

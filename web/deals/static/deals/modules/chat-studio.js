@@ -1,6 +1,6 @@
 /* Deal Chat Studio: Phase Stepper, Execution Trace, EBITDA Bridge, and Interactive HITL Forms. */
 
-import { formatShortUsd, isImeComposing, newClientMessageId } from "./api.js";
+import { element, exact, valueRow, isImeComposing, newClientMessageId } from "./api.js";
 
 const PHASES = [
   { key: "intake", label: "1. Intake" },
@@ -46,11 +46,8 @@ export function renderTraceAccordion(container, traceSteps) {
   details.className = "trace-accordion";
   const summary = document.createElement("summary");
   const left = document.createElement("span");
-  left.textContent = `${steps.length} workflow trace step(s) executed`;
-  const right = document.createElement("span");
-  right.className = "mono badge badge-accent";
-  right.textContent = "Server Ledger";
-  summary.append(left, right);
+  left.textContent = "Workflow details";
+  summary.append(left);
   details.appendChild(summary);
 
   const ul = document.createElement("ul");
@@ -68,324 +65,218 @@ export function renderTraceAccordion(container, traceSteps) {
   container.appendChild(details);
 }
 
-export function renderTargetSummaryBridge(container, summary) {
-  if (!container) return;
-  container.replaceChildren();
-  if (!summary) {
-    container.hidden = true;
-    return;
-  }
-  container.hidden = false;
-
-  const items = [
-    { lbl: "Reported EBITDA", val: formatShortUsd(summary.reported_ebitda) },
-    { lbl: "Net Adj.", val: formatShortUsd(summary.total_adjustments) },
-    { lbl: "Normalized", val: formatShortUsd(summary.normalized_ebitda) },
-  ];
-  items.forEach((item) => {
-    const cell = document.createElement("div");
-    cell.className = "ebitda-bridge-cell tabular";
-    const lbl = document.createElement("div");
-    lbl.className = "lbl";
-    lbl.textContent = item.lbl;
-    const val = document.createElement("div");
-    val.className = "val";
-    val.textContent = item.val;
-    cell.append(lbl, val);
-    container.appendChild(cell);
-  });
+function bridge(parent, data) {
+  if (!data) return;
+  const values = element("dl", "", "values");
+  valueRow(values, "Normalized EBITDA · " + (data.ebitda_period || "Unknown period") + " · USD",
+    exact(data.normalized_ebitda));
+  const breakdown = element("details");
+  const lines = element("dl", "", "values");
+  valueRow(lines, "Reported EBITDA", exact(data.reported_ebitda));
+  valueRow(lines, "Net adjustments", exact(data.total_adjustments));
+  for (const item of data.adjustment_items || []) valueRow(lines, item.description, exact(item.amount));
+  breakdown.append(element("summary", "View adjustments"), lines);
+  parent.append(values, breakdown);
 }
 
-export function renderChatStudio({
-  data,
-  onSubmitAnswer,
-  onResumePendingReply,
-}) {
-  const stepper = document.getElementById("studio-phase-stepper");
-  const traceBox = document.getElementById("studio-trace-box");
-  const bridgeBox = document.getElementById("studio-ebitda-bridge");
-  renderPhaseStepper(stepper, data.phase || "intake", data.status);
-  renderTraceAccordion(traceBox, data.trace_steps);
-  renderTargetSummaryBridge(bridgeBox, data.target_summary);
+function peerSelection(form, question, decision, btn, payload) {
+  form.classList.add("workspace", "peer-layout");
+  const min = payload.min_required || 3;
+  const jump = element("a", "Jump to confirmation", "jump");
+  jump.href = "#peer-choice";
+  decision.id = "peer-choice";
+  decision.tabIndex = -1;
+  const head = element("div", "", "card-header");
+  head.append(element("span", "Peer review", "note"), jump);
+  question.prepend(head, element("h2", "Which companies should we include?"),
+    element("p", "Choose at least " + min + " peers. We recommend 5.", "muted-note"));
 
+  const candidates = element("section", "", "card candidates");
+  const header = element("div", "", "card-header");
+  const count = element("span", "", "note");
+  count.setAttribute("role", "status");
+  header.append(element("h3", "Comparable companies"), count);
+  const scroll = element("div", "", "table-wrapper");
+  scroll.tabIndex = 0;
+  scroll.setAttribute("role", "region");
+  scroll.setAttribute("aria-label", "Comparable companies");
+  const table = element("table");
+  const titles = table.createTHead().insertRow();
+  for (const title of ["Ticker", "Rank", "Size", "Score"]) titles.append(element("th", title));
+  const rows = table.createTBody();
+  scroll.append(table);
+  candidates.append(header, scroll);
+  form.append(candidates);
+
+  const input = element("input");
+  input.id = "hitl-peers";
+  input.value = (payload.selected_peers || []).join(", ");
+  const label = element("label", "Selected tickers · separate with commas");
+  label.append(input);
+  const reasons = element("div");
+  const error = element("p", "", "error-text");
+  decision.append(label, reasons, error);
+  const selected = () => new Set(input.value.split(",").map(x => x.trim().toUpperCase()).filter(Boolean));
+  const scores = new Map((payload.peer_scores || []).map(row => [row.ticker, row]));
+  const pool = new Set(payload.candidate_tickers || []);
+  const controls = new Map();
+  const rationale = new Map();
+
+  for (const ticker of new Set([...selected(), ...scores.keys(), ...pool])) {
+    const meta = scores.get(ticker) || {};
+    const row = rows.insertRow();
+    const label = element("label");
+    const check = element("input");
+    check.type = "checkbox";
+    check.value = ticker;
+    controls.set(ticker, check);
+    label.append(check, ticker);
+    row.insertCell().append(label);
+    row.insertCell().textContent = meta.rank_order ?? "—";
+    row.insertCell().textContent = (meta.ev_tier || "—").replaceAll("_", " ");
+    const score = row.insertCell();
+    if (meta.total_score != null) {
+      const bar = element("meter");
+      bar.max = 1;
+      bar.value = Number(meta.total_score);
+      bar.setAttribute("aria-hidden", "true");
+      score.append(bar, String(meta.total_score));
+    } else score.textContent = "—";
+    check.onchange = () => {
+      const chosen = selected();
+      if (check.checked) chosen.add(ticker);
+      else chosen.delete(ticker);
+      input.value = [...chosen].join(", ");
+      sync();
+    };
+  }
+  candidates.append(element("p", "Score measures screening fit. A dash means unavailable.", "muted-note"));
+  function sync() {
+    const chosen = selected();
+    for (const [ticker, check] of controls) check.checked = chosen.has(ticker);
+    for (const [ticker, field] of rationale) {
+      field.parentElement.hidden = !chosen.has(ticker);
+      field.disabled = !chosen.has(ticker);
+    }
+    for (const ticker of chosen) {
+      if (pool.has(ticker) || rationale.has(ticker)) continue;
+      const label = element("label", "Why include " + ticker + " outside this industry?");
+      const field = element("input");
+      field.required = true;
+      field.pattern = ".*\\S.*";
+      field.dataset.outsideTicker = ticker;
+      rationale.set(ticker, field);
+      label.append(field);
+      reasons.append(label);
+    }
+    count.textContent = chosen.size + " selected";
+    btn.textContent = "Confirm " + chosen.size + " peers";
+    btn.disabled = chosen.size < min;
+    error.textContent = btn.disabled ? "Choose at least " + min + " different peers." : "";
+  }
+  input.oninput = sync;
+  sync();
+  return () => {
+    const approved_peers = [...selected()];
+    const outside = approved_peers.filter(t => !pool.has(t));
+    if (!outside.length) return approved_peers;
+    return { approved_peers, rationale: Object.fromEntries(outside.map(t => [t, rationale.get(t).value.trim()])) };
+  };
+}
+
+function clarify(question, payload) {
+  question.prepend(element("h2", "Confirm the missing information"));
+  for (const prompt of payload.questions || []) question.append(element("p", prompt));
+  const fields = payload.missing_fields || [];
+  if (!fields.length) {
+    const label = element("label", payload.structured ? 'Corrected fields, e.g. {"revenue":"12000000"}' : "Your answer");
+    const input = element("input");
+    input.required = true;
+    input.onkeydown = event => {
+      if (event.key === "Enter" && isImeComposing(event)) event.preventDefault();
+    };
+    label.append(input);
+    question.append(label);
+    return () => input.value.trim();
+  }
+  const pairs = fields.map(name => {
+    const label = element("label", name.replaceAll("_", " "));
+    const input = element(name === "ebitda_period" ? "select" : "input");
+    if (name === "ebitda_period") {
+      input.append(new Option("Choose a period", ""), new Option("FY"), new Option("LTM"));
+    }
+    input.required = true;
+    label.append(input);
+    question.append(label);
+    return [name, input];
+  });
+  return () => Object.fromEntries(pairs.map(([name, input]) => [name, input.value.trim()]));
+}
+
+export function renderChatStudio({ data, canEdit, send }) {
+  renderPhaseStepper(document.getElementById("studio-phase-stepper"), data.phase, data.status);
+  renderTraceAccordion(document.getElementById("studio-trace-box"), data.trace_steps);
   const log = document.getElementById("chat-log");
   log.replaceChildren();
-  for (const m of data.messages || []) {
-    const div = document.createElement("div");
-    div.className = "msg msg-" + m.sender_type;
-    div.textContent = m.body;
-    log.appendChild(div);
-  }
-  log.scrollTop = log.scrollHeight;
+  for (const m of data.messages || []) log.append(element("div", m.body, "msg msg-" + m.sender_type));
 
   const box = document.getElementById("chat-prompt-box");
   box.replaceChildren();
+  const status = document.getElementById("run-status");
   const p = data.pending_action;
-  if (!p) {
-    box.style.display = "none";
+  status.textContent = "";
+  if (!p || !canEdit) {
+    status.textContent = p ? "Waiting for the assigned analyst." :
+      data.has_packet ? "Run complete. Open Report to inspect the frozen results." : "Run status: " + data.status;
+    document.getElementById("conversation").open = true;
     return;
   }
-  box.style.display = "block";
-
-  const form = document.createElement("form");
-  form.className = "hitl-panel";
-
-  const titleRow = document.createElement("div");
-  titleRow.className = "card-header";
-  titleRow.style.marginBottom = "8px";
-  const titleStrong = document.createElement("strong");
-  titleStrong.style.fontSize = "13px";
-  titleStrong.textContent = "Pending Decision: ";
-  const code = document.createElement("code");
-  code.className = "mono badge badge-accent";
-  code.textContent = p.action;
-  titleStrong.appendChild(code);
-  titleRow.appendChild(titleStrong);
-  form.appendChild(titleRow);
-
-  if (p.pending_reply) {
-    const note = document.createElement("p");
-    note.className = "muted-note";
-    note.textContent = "An interrupted submission is waiting to resume safely using its original idempotent message ID.";
-    form.appendChild(note);
-    const retry = document.createElement("button");
-    retry.type = "button";
-    retry.textContent = "Resume previously sent reply";
-    retry.addEventListener("click", () => onResumePendingReply(retry, p.pending_reply));
-    form.appendChild(retry);
-    box.appendChild(form);
-    return;
-  }
-
+  const form = element("form");
+  const question = element("div", "", "card question");
+  form.append(question);
+  box.append(form);
   const payload = p.payload || {};
-  if (p.action === "confirm_industry") {
-    const hint = document.createElement("p");
-    hint.className = "muted-note";
-    hint.textContent = "Select the target industry taxonomy for public SEC comparable peer screening.";
-    form.appendChild(hint);
-
-    const lbl = document.createElement("label");
-    lbl.setAttribute("for", "hitl-industry");
-    lbl.textContent = "Confirmed Industry Taxonomy";
-    form.appendChild(lbl);
-
-    const sel = document.createElement("select");
-    sel.id = "hitl-industry";
-    sel.name = "confirmed_industry";
-    for (const ind of payload.allowed || []) {
-      const opt = document.createElement("option");
-      opt.value = ind;
-      opt.textContent = ind;
-      if (ind === payload.proposed) opt.selected = true;
-      sel.appendChild(opt);
-    }
-    form.appendChild(sel);
-
-    const pills = document.createElement("div");
-    pills.className = "hitl-pill-grid";
-    for (const ind of payload.allowed || []) {
-      const pill = document.createElement("button");
-      pill.type = "button";
-      pill.className = "hitl-pill" + (ind === sel.value ? " is-selected" : "");
-      pill.textContent = ind.replace(/_/g, " ");
-      pill.addEventListener("click", () => {
-        sel.value = ind;
-        pills.querySelectorAll(".hitl-pill").forEach((b) => b.classList.remove("is-selected"));
-        pill.classList.add("is-selected");
-      });
-      pills.appendChild(pill);
-    }
-    sel.addEventListener("change", () => {
-      pills.querySelectorAll(".hitl-pill").forEach((b, idx) => {
-        const indVal = (payload.allowed || [])[idx];
-        b.classList.toggle("is-selected", indVal === sel.value);
-      });
-    });
-    form.appendChild(pills);
-  } else if (p.action === "peer_review") {
-    const scoresByTicker = new Map(
-      (payload.peer_scores || []).map((s) => [String(s.ticker || "").toUpperCase(), s])
-    );
-
-    const cardsWrap = document.createElement("div");
-    cardsWrap.className = "peer-card-list";
-
-    const lbl = document.createElement("label");
-    lbl.setAttribute("for", "hitl-peers");
-    lbl.textContent = "Approved peer tickers (comma-separated, min " + (payload.min_required || 3) + ")";
-    const inp = document.createElement("input");
-    inp.id = "hitl-peers";
-    inp.name = "approved_peers";
-    inp.className = "mono";
-    inp.value = (payload.selected_peers || []).join(", ");
-
-    const syncPeerCards = () => {
-      const chosen = new Set(
-        inp.value.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean)
-      );
-      cardsWrap.querySelectorAll(".peer-card-btn").forEach((cardBtn) => {
-        cardBtn.classList.toggle("is-selected", chosen.has(cardBtn.dataset.ticker));
-      });
-    };
-
-    const shownTickers = Array.from(
-      new Set([
-        ...(payload.selected_peers || []).map((t) => String(t).toUpperCase()),
-        ...(payload.peer_scores || []).map((s) => String(s.ticker || "").toUpperCase()),
-      ])
-    ).slice(0, 8);
-
-    shownTickers.forEach((ticker) => {
-      const meta = scoresByTicker.get(ticker) || {};
-      const cBtn = document.createElement("button");
-      cBtn.type = "button";
-      cBtn.className = "peer-card-btn";
-      cBtn.dataset.ticker = ticker;
-
-      const left = document.createElement("span");
-      const tStrong = document.createElement("strong");
-      tStrong.className = "mono";
-      tStrong.textContent = ticker;
-      left.appendChild(tStrong);
-      if (meta.ev_tier) {
-        left.appendChild(document.createTextNode(" · " + String(meta.ev_tier).replace(/_/g, " ")));
-      }
-
-      const right = document.createElement("span");
-      right.className = "tabular";
-      right.style.fontSize = "11.5px";
-      right.style.color = "var(--studio-subtle)";
-      const scoreNum = meta.total_score ? Number(meta.total_score).toFixed(2) : "—";
-      right.textContent = meta.rank_order ? `Rank #${meta.rank_order} · Score ${scoreNum}` : "Candidate";
-
-      cBtn.append(left, right);
-      cBtn.addEventListener("click", () => {
-        const list = inp.value.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
-        const idx = list.indexOf(ticker);
-        if (idx >= 0) {
-          list.splice(idx, 1);
-        } else {
-          list.push(ticker);
-        }
-        inp.value = list.join(", ");
-        inp.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-      cardsWrap.appendChild(cBtn);
-    });
-
-    form.appendChild(cardsWrap);
-    form.appendChild(lbl);
-    form.appendChild(inp);
-
-    const outsideBox = document.createElement("div");
-    outsideBox.id = "hitl-outside-reasons";
-    form.appendChild(outsideBox);
-    const poolSet = new Set((payload.candidate_tickers || []).map((x) => String(x).toUpperCase()));
-    const syncOutsideInputs = () => {
-      outsideBox.replaceChildren();
-      const chosen = inp.value.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
-      for (const t of chosen) {
-        if (!poolSet.has(t)) {
-          const rLbl = document.createElement("label");
-          rLbl.textContent = "Rationale for out-of-pool peer " + t;
-          const rInp = document.createElement("input");
-          rInp.dataset.outsideTicker = t;
-          rInp.required = true;
-          outsideBox.append(rLbl, rInp);
-        }
-      }
-      syncPeerCards();
-    };
-    inp.addEventListener("input", syncOutsideInputs);
-    syncOutsideInputs();
-  } else if (p.action === "intake_clarify") {
-    const missing = payload.missing_fields || [];
-    if (missing.length > 0) {
-      for (const field of missing) {
-        const lbl = document.createElement("label");
-        lbl.textContent = field.replace(/_/g, " ");
-        form.appendChild(lbl);
-        if (field === "ebitda_period") {
-          const sel = document.createElement("select");
-          sel.dataset.clarifyField = "ebitda_period";
-          sel.required = true;
-          const prompt = new Option("Choose a reporting period", "", true, true);
-          prompt.disabled = true;
-          sel.add(prompt);
-          for (const optVal of ["FY", "LTM"]) {
-            const opt = document.createElement("option");
-            opt.value = optVal;
-            opt.textContent = optVal;
-            sel.appendChild(opt);
-          }
-          form.appendChild(sel);
-        } else {
-          const inp = document.createElement("input");
-          inp.dataset.clarifyField = field;
-          inp.required = true;
-          form.appendChild(inp);
-        }
-      }
-    } else {
-      const inp = document.createElement("input");
-      inp.id = "hitl-clarify-text";
-      inp.required = true;
-      inp.placeholder = payload.structured ? 'Correct fields, e.g. {"revenue":"12000000"}' : "Enter clarification";
-      inp.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          if (isImeComposing(event)) return;
-          form.requestSubmit();
-        }
-      });
-      form.appendChild(inp);
-    }
-  }
-
-  const btn = document.createElement("button");
+  if (payload.error) question.append(element("p", payload.error, "error-box"));
+  for (const issue of payload.inconsistencies || []) question.append(element("p", issue, "warning"));
+  const btn = element("button");
   btn.type = "submit";
-  btn.textContent = "Send Response";
-  btn.style.marginTop = "12px";
-  form.appendChild(btn);
-
-  form.addEventListener("submit", async function (ev) {
-    ev.preventDefault();
-    let answer;
-    if (p.action === "confirm_industry") {
-      answer = document.getElementById("hitl-industry").value;
-    } else if (p.action === "peer_review") {
-      const tickers = document.getElementById("hitl-peers").value
-        .split(",")
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean);
-      const ratInputs = form.querySelectorAll("[data-outside-ticker]");
-      if (ratInputs.length > 0) {
-        const rationale = {};
-        ratInputs.forEach((r) => {
-          rationale[r.dataset.outsideTicker] = r.value.trim();
-        });
-        answer = { approved_peers: tickers, rationale };
-      } else {
-        answer = tickers;
-      }
-    } else {
-      const fields = form.querySelectorAll("[data-clarify-field]");
-      if (fields.length > 0) {
-        const outObj = {};
-        fields.forEach((el) => {
-          outObj[el.dataset.clarifyField] = el.value.trim();
-        });
-        answer = outObj;
-      } else {
-        answer = document.getElementById("hitl-clarify-text").value.trim();
-      }
-    }
-    await onSubmitAnswer(btn, {
-      client_message_id: newClientMessageId(),
-      prompt_id: p.prompt_id,
-      answer,
-    });
-  });
-
-  box.appendChild(form);
+  if (p.pending_reply) {
+    question.append(element("h2", "Resume saved reply"), element("p", JSON.stringify(p.pending_reply.answer)), btn);
+    btn.textContent = "Resume saved reply";
+    form.onsubmit = event => { event.preventDefault(); send(btn, p.pending_reply); };
+    return;
+  }
+  let answer;
+  let decision = question;
+  if (data.target_summary || payload.ebitda_summary) {
+    bridge(question, { ...data.target_summary, ...payload.ebitda_summary });
+  }
+  if (p.action === "peer_review") {
+    decision = element("div", "", "card decision");
+    answer = peerSelection(form, question, decision, btn, payload);
+    form.append(decision);
+  } else if (p.action === "confirm_industry") {
+    question.prepend(element("h2", "Which industry best describes this company?"));
+    const label = element("label", "Industry for peer screening");
+    const select = element("select");
+    select.id = "hitl-industry";
+    select.required = true;
+    for (const id of payload.allowed || []) select.add(new Option(id.replaceAll("_", " "), id));
+    select.value = payload.proposed || "";
+    label.append(select);
+    question.append(label);
+    btn.textContent = "Confirm industry";
+    answer = () => select.value;
+  } else if (p.action === "intake_clarify") {
+    answer = clarify(question, payload);
+    btn.textContent = "Save answer";
+  } else {
+    question.append("This decision needs manual review.");
+    return;
+  }
+  decision.append(btn);
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (!btn.disabled) send(btn, { client_message_id: newClientMessageId(), prompt_id: p.prompt_id, answer: answer() });
+  };
 }

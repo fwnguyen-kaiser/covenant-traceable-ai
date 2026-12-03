@@ -1,15 +1,29 @@
-# Project Covenant AI (`covenant-ai` & `covenant_web`)
+# Covenant
 
-Deterministic **EV/EBITDA** and **EV/Sales** trading-comps valuation compiler for private businesses: LangGraph HITL workflow, US-GAAP EDGAR (`cover-gaap-v3`) & PostgreSQL snapshots, Midnight Ledger Django studio, and SHA-256 frozen review packets.
+Covenant is a local workspace for preparing and reviewing private-company valuations. An analyst records the company's inputs, answers the agent's questions and submits a report. A reviewer checks the evidence. An assigned release administrator confirms the exact version that can go to the client.
 
 [Docs](docs/README.md) | [Product](docs/product.md) | [Architecture](docs/architecture.md) | [Reference](docs/reference.md) | [Ops](docs/ops.md) | [Eval & QA](docs/eval.md) | [Integrity Spec](docs/financial-data-integrity.md) | [ERD](docs/covenant-erd.mmd)
 
-## Structure
+## Design decisions
+
+| Question | How Covenant handles it |
+| --- | --- |
+| What did the analyst actually enter? | Each save appends a profile version. Editing a description carries forward the original reported figures, adjustments and sources. Unknown debt or cash stays unknown. |
+| Where does a conversation resume? | Each run has its own URL and saved checkpoint. The Agent section reopens the pending question. A completed run opens its frozen Report. |
+| Who can deliver the result? | The server checks case membership, permissions, separation of duties and the packet digest. A warning requires acknowledgement on that version. |
+| What belongs in the agent? | Python computes the financial results with decimal arithmetic. The workflow handles questions, explicit human choices and recorded evidence. Private case inputs are processed locally. |
+| How does the interface work on a small screen? | Profile, Agent and Report share one case. Peer decisions sit beside their evidence when both fit. On narrow screens the same controls stack and a jump link leads to confirmation. |
+
+### Walk through the demo
+
+After setup, sign in as the demo analyst, create a case, save its **Profile** and select **Start run**. In **Agent**, confirm the industry and choose comparable companies. **Report** opens when the run completes. Submit it for review. For a new case, use the admin console to assign a reviewer and a release administrator. Each signs in separately and opens the same report from their queue. The final download includes the result, comparable companies and sources.
+
+## Repository map
 
 ```text
 projectCovenant/
 ├── ai/                  # `covenant-ai` package: domain math, LangGraph nodes, LLM prompts, EDGAR/Postgres, CLI, eval
-├── web/                 # `covenant_web` Django app: auth/RBAC, REST JSON APIs (/api/*), Midnight Ledger UI
+├── web/                 # Django pages, session authentication and same-origin JSON API
 ├── db/init.sql          # Core domain & audit schema owner (paired with db_schema.py)
 ├── docs/                # Product, architecture, reference, ops, eval, financial integrity spec, and ERD
 ├── .githooks/           # English-only pre-commit & commit-msg hooks
@@ -75,12 +89,12 @@ Full variable catalog: [`.env.example`](.env.example), [`docs/reference.md`](doc
 | Task | Command |
 | :--- | :--- |
 | **Start Web UI** | `.\ai\.venv\Scripts\python.exe web\manage.py runserver 127.0.0.1:8000` |
-| **Seed Baseline (Offline)** | `.\ai\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --method-version cover-gaap-v3 --offline` *(from `ai/`)* |
-| **Compare v2 vs v3** | `.\ai\.venv\Scripts\python.exe -m covenant_ai.scripts.compare_edgar_methods --cache src/covenant_ai/.edgar_cache --prices market_price_snapshots.csv --catalog src/covenant_ai/peer_verification.json --output comparison.json` |
+| **Seed Baseline (Offline)** | `.\.venv\Scripts\python.exe -m covenant_ai.scripts.seed_db --method-version cover-gaap-v3 --offline` *(from `ai/`)* |
+| **Compare v2 vs v3** | `.\.venv\Scripts\python.exe -m covenant_ai.scripts.compare_edgar_methods --cache src/covenant_ai/.edgar_cache --prices market_price_snapshots.csv --catalog src/covenant_ai/peer_verification.json --output comparison.json` *(from `ai/`)* |
 | **Run CLI Valuation** | `covenant --input intake.json --thread-id demo-1 --pause-after-intake` |
-| **AI Full Test Suite** | `.\ai\.venv\Scripts\python.exe -m pytest -q` *(from `ai/`)* |
+| **AI Full Test Suite** | `.\.venv\Scripts\python.exe -m pytest -q` *(from `ai/`)* |
 | **Web + Browser E2E** | `.\ai\.venv\Scripts\python.exe -m pytest -v web/deals/tests.py web/deals/test_browser_e2e.py` |
-| **Offline Eval Probes** | `.\ai\.venv\Scripts\python.exe -m pytest -v tests/eval/test_eval_harness.py` *(from `ai/`)* |
+| **Offline Eval Probes** | `.\.venv\Scripts\python.exe -m pytest -v tests/eval/test_eval_harness.py` *(from `ai/`)* |
 | **Dependency Audit** | `pip-audit -r ai/requirements.txt -r web/requirements.txt` *(when `pip-audit` is installed)* |
 
 ## Local Postgres & Verification

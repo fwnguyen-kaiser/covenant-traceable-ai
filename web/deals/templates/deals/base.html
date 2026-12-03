@@ -1,53 +1,52 @@
 {% load static %}
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html lang="en" data-studio-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232563eb'/%3E%3Ctext x='16' y='21' font-family='system-ui,sans-serif' font-size='14' font-weight='700' fill='%23ffffff' text-anchor='middle'%3EPC%3C/text%3E%3C/svg%3E">
-  <script>try{var s=localStorage.getItem("covenant-color-scheme");var m=s==="light"?"light":"dark";document.querySelector('meta[name="color-scheme"]').content=m;document.documentElement.setAttribute("data-studio-theme",m);}catch(e){}</script>
-  <title>{% block title %}Project Covenant{% endblock %}</title>
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <script>try{if(localStorage.getItem("covenant-color-scheme")==="dark")document.documentElement.dataset.studioTheme="dark"}catch(e){}</script>
+  <title>{% block title %}Covenant{% endblock %}</title>
   <link rel="stylesheet" href="{% static 'deals/app.css' %}">
 </head>
 <body {% block body_attrs %}{% endblock %}>
+  <a href="#main" class="skip">Skip to content</a>
   <header class="topbar">
-    <div class="topbar-brand-group">
-      <a class="brand-mark" href="/">
-        <span class="brand-glyph" aria-hidden="true">PC</span>
-        <span>
-          <span class="brand-title" style="display:block;">Project Covenant</span>
-          <span class="brand-subtitle" style="display:block;">Institutional EV/EBITDA Studio &middot; cover-gaap-v3</span>
-        </span>
-      </a>
+    <div class="wrap">
+      <a class="brand-mark" href="/"><span class="brand-glyph" aria-hidden="true"></span>Covenant</a>
       {% if actor %}
-      <nav class="topbar-nav" aria-label="Workspace navigation">
-        <a href="/" {% if nav_active == "cases" %}aria-current="page"{% endif %}>Deal Cases</a>
-        <a href="/reviews/" {% if nav_active == "reviews" %}aria-current="page"{% endif %}>Review &amp; Release Queue</a>
-        {% if actor.role == "admin" %}
-          <a href="/admin-console/" {% if nav_active == "admin" %}aria-current="page"{% endif %}>Admin Console</a>
-        {% endif %}
+      <button class="btn-secondary nav-toggle" aria-expanded="false" aria-controls="navigation">Menu</button>
+      <nav id="navigation" aria-label="Workspace">
+        <a href="/" {% if nav_active == "cases" %}aria-current="page"{% endif %}>Cases</a>
+        <a href="/reviews/" {% if nav_active == "reviews" %}aria-current="page"{% endif %}>Reviews{% if actor.can_release_report %} &amp; releases{% endif %}</a>
+        {% if actor.role == "admin" %}<a href="/admin-console/" {% if nav_active == "admin" %}aria-current="page"{% endif %}>Admin</a>{% endif %}
       </nav>
+      <details class="account menu">
+        <summary>Account</summary>
+        <div>
+          <strong>{{ actor.email }}</strong>
+          <span>{{ actor.role|title }}{% if actor.can_release_report %} · Release permission{% endif %}</span>
       {% endif %}
-    </div>
-    <div class="topbar-actions">
-      <button id="theme-toggle-btn" type="button" class="theme-toggle-btn" aria-pressed="false">Light Mode</button>
+          <button id="theme-toggle-btn" class="btn-secondary" type="button">Dark mode</button>
       {% if actor %}
-        <span class="badge mono">{{ actor.email }} ({{ actor.role }})</span>
-        {% if actor.can_release_report %}
-          <span class="badge badge-ok">report.release</span>
-        {% endif %}
-        <form action="/logout/" method="post" style="margin:0;">
-          {% csrf_token %}
-          <button type="submit" class="btn-secondary btn-sm">Log Out</button>
-        </form>
+          <form action="/logout/" method="post">{% csrf_token %}<button class="btn-secondary">Sign out</button></form>
+        </div>
+      </details>
       {% endif %}
     </div>
   </header>
-  <main class="container">
+  <main id="main" class="wrap">
     {% block content %}{% endblock %}
   </main>
+  <dialog aria-labelledby="confirmation-title" aria-describedby="confirmation-text">
+    <h2 id="confirmation-title"></h2>
+    <p id="confirmation-text"></p>
+    <form method="dialog" class="actions">
+      <button autofocus value="cancel" class="btn-secondary">Cancel</button>
+      <button id="confirm-action" value="confirm"></button>
+    </form>
+  </dialog>
   <script type="module" src="{% static 'deals/app.js' %}"></script>
-  {% block scripts %}{% endblock %}
 </body>
 </html>

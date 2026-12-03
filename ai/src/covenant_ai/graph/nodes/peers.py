@@ -39,7 +39,7 @@ def confirm_industry_node(state: ValuationState) -> dict[str, Any]:
     if profile is not None:
         ebitda_summary = {
             "reported_ebitda": str(profile.reported_ebitda) if profile.reported_ebitda is not None else None,
-            "total_adjustments": str(schedule.total_adjustments) if schedule is not None else "0",
+            "total_adjustments": str(schedule.total_adjustments) if schedule is not None else None,
             "normalized_ebitda": str(profile.ebitda),
             "ebitda_period": profile.ebitda_period,
             "target_fiscal_year": profile.target_fiscal_year,
@@ -106,8 +106,15 @@ def confirm_industry_node(state: ValuationState) -> dict[str, Any]:
                     }
                 )
                 state_prov = dict(state.get("intake_provenance") or {})
-                state_prov["industry"] = confirmed_fi.model_dump(mode="json")
+                state_prov.update({key: item.model_dump(mode="json") for key, item in new_prov.items()})
                 updates["intake_provenance"] = state_prov
+                if state.get("intake_answers"):
+                    corrected = dict(state["intake_answers"])
+                    corrected.update(industry=confirmed, inconsistencies=updated_inc,
+                                     inference_provenance=state_prov)
+                    if updated_biz is not None:
+                        corrected["sub_industry"] = updated_biz.sub_industry
+                    updates["intake_answers"] = corrected
                 updates["inconsistencies"] = list(
                     dict.fromkeys([*(state.get("inconsistencies") or []), *notes])
                 )

@@ -14,18 +14,17 @@ export function currentTheme() {
     // Storage unavailable; inspect root attribute cleanly.
   }
   const attr = document.documentElement.getAttribute("data-studio-theme");
-  return attr === "light" ? "light" : "dark";
+  return attr === "dark" ? "dark" : "light";
 }
 
 export function applyTheme(mode) {
-  const resolved = mode === "light" ? "light" : "dark";
+  const resolved = mode === "dark" ? "dark" : "light";
   const meta = getMetaTag();
   if (meta) meta.setAttribute("content", resolved);
   document.documentElement.setAttribute("data-studio-theme", resolved);
   const btn = document.getElementById("theme-toggle-btn");
   if (btn) {
     btn.textContent = resolved === "dark" ? "Light Mode" : "Dark Mode";
-    btn.setAttribute("aria-pressed", String(resolved === "light"));
     btn.setAttribute(
       "aria-label",
       resolved === "dark" ? "Switch workspace to light mode" : "Switch workspace to dark mode"
@@ -48,8 +47,8 @@ export function initTheme() {
     });
   }
   window.addEventListener("storage", (ev) => {
-    if (ev.key === STORAGE_KEY) {
-      applyTheme(ev.newValue === "light" ? "light" : "dark");
+    if (ev.key === STORAGE_KEY || ev.key === null) {
+      applyTheme(ev.newValue);
     }
   });
 }

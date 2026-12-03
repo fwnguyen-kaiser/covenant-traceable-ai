@@ -43,8 +43,18 @@ def _to_jsonb(data: Any) -> str:
     return json.dumps(data, default=_json_default)
 
 
-def _profile_digest(profile: CompanyProfile, answers: dict | None) -> str:
-    encoded = json.dumps([profile.model_dump(mode="json"), answers or {}], sort_keys=True, default=_json_default)
+def _profile_digest(
+    profile: CompanyProfile, answers: dict | None, stored_schedule: dict | None = None,
+) -> str:
+    data = profile.model_dump(mode="json")
+    # Rebuilding structured intake generates fresh line IDs. Compare using the
+    # saved IDs while still hashing every ordered line, amount and source answer.
+    if answers and stored_schedule:
+        lines = (data.get("adjustment_schedule") or {}).get("line_items", [])
+        for line, previous in zip(lines, stored_schedule.get("line_items", [])):
+            if "id" in previous:
+                line["id"] = previous["id"]
+    encoded = json.dumps([data, answers or {}], sort_keys=True, default=_json_default)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -177,20 +187,20 @@ class PostgresCaseRepository:
         actor_id: UUID | None = None,
     ) -> tuple[UUID, UUID]:
         """Reconcile against the committed profile version in one transaction."""
-        target_digest = _profile_digest(profile, answers)
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
             row = conn.execute(
-                "SELECT r.id, r.case_id, r.status, p.extra->>'profile_digest' "
+                "SELECT r.id, r.case_id, r.status, p.extra->>'profile_digest', p.extra->'adjustment_schedule' "
                 "FROM analysis_runs r LEFT JOIN company_profiles p ON p.id=r.profile_id "
                 "WHERE r.thread_id=%s FOR UPDATE OF r", (thread_id,)
             ).fetchone()
             if row is None:
                 if case_id is not None and profile_id is not None:
                     existing_prof = conn.execute(
-                        "SELECT id, extra->>'profile_digest' FROM company_profiles WHERE id=%s AND case_id=%s",
+                        "SELECT id, extra->>'profile_digest', extra->'adjustment_schedule' "
+                        "FROM company_profiles WHERE id=%s AND case_id=%s",
                         (str(profile_id), str(case_id)),
                     ).fetchone()
-                    if existing_prof is not None and existing_prof[1] == target_digest:
+                    if existing_prof and existing_prof[1] == _profile_digest(profile, answers, existing_prof[2]):
                         resolved_case_id = _coerce_uuid(case_id)
                         resolved_profile_id = _coerce_uuid(profile_id)
                     else:
@@ -217,8 +227,8 @@ class PostgresCaseRepository:
                     connection=conn,
                 )
                 return resolved_case_id, run_id
-            run_id, existing_case_id, status, digest = row
-            if status == "running" and digest != target_digest:
+            run_id, existing_case_id, status, digest, schedule = row
+            if status == "running" and digest != _profile_digest(profile, answers, schedule):
                 _, new_profile_id = self.create_case_and_profile(
                     profile,
                     answers,
@@ -241,6 +251,10 @@ class PostgresCaseRepository:
     ) -> tuple[UUID, UUID]:
         """Insert/update a case row and append a new versioned company_profiles row."""
         extra_payload = {
+            **profile.model_dump(mode="json", include={
+                "company_name", "debt_like_items", "lease_liabilities", "preferred_equity",
+                "minority_interest", "pension_liabilities", "working_capital_adjustment",
+            }),
             "ebitda_period": profile.ebitda_period,
             "target_fiscal_year": profile.target_fiscal_year,
             "period_end_date": (
@@ -285,6 +299,10 @@ class PostgresCaseRepository:
             "intake_answers": intake_answers or {},
             "profile_digest": _profile_digest(profile, intake_answers),
         }
+        if intake_answers is None:
+            for key in profile.model_fields_set & {"cash", "total_debt"}:
+                value = getattr(profile, key)
+                extra_payload[key] = str(value) if value is not None else None
 
         with (nullcontext(connection) if connection is not None else psycopg.connect(self.db_url, connect_timeout=5)) as conn:
             with conn.cursor() as cur:

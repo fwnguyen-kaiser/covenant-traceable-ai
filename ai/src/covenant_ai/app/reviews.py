@@ -225,23 +225,31 @@ class ReviewService:
             "review_events": events,
         }
 
-    def submit_for_review(self, actor: ActorContext, run_id: UUID) -> dict[str, Any]:
+    def submit_for_review(
+        self, actor: ActorContext, run_id: UUID, *, expected_digest: str | None = None,
+    ) -> dict[str, Any]:
         """Analyst submits a completed frozen draft snapshot to reviewer queue."""
         case_id = self.authz.resolve_case_id_for_run(run_id)
         self.authz.require_can_submit_report(actor, case_id)
 
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
-                "SELECT status, review_status, review_packet, thread_id, packet_hmac FROM analysis_runs WHERE id = %s FOR UPDATE;",
+                "SELECT r.status, r.review_status, r.review_packet, r.thread_id, r.packet_hmac, c.status "
+                "FROM analysis_runs r JOIN cases c ON c.id=r.case_id WHERE r.id=%s "
+                "FOR UPDATE OF r FOR SHARE OF c;",
                 (str(run_id),),
             ).fetchone()
             if row is None:
                 raise RunNotFoundError("Analysis run not found.")
+            if row[5] == "archived":
+                raise ConflictAppError("Restore the case before submitting a report.")
             if str(row[0]) != "completed" or not row[2]:
                 raise ConflictAppError("Only completed runs with a frozen report packet can be submitted.")
             if str(row[1]) not in {"draft", "changes_requested"}:
                 raise ConflictAppError(f"Cannot submit report from review_status={row[1]!r}.")
             digest = compute_packet_digest(row[2])
+            if expected_digest is not None and expected_digest != digest:
+                raise ConflictAppError("Packet changed. Reload and inspect the report before submitting.")
             try:
                 verify_stored_packet_hmac(run_id, digest, row[4])
             except ValueError as exc:
@@ -298,16 +306,18 @@ class ReviewService:
             row = conn.execute(
                 """
                 SELECT r.status, r.review_status, r.review_packet, r.thread_id,
-                       c.owner_id, r.submitted_by, r.packet_hmac
+                       c.owner_id, r.submitted_by, r.packet_hmac, c.status
                 FROM analysis_runs r
                 JOIN cases c ON c.id = r.case_id
-                WHERE r.id = %s FOR UPDATE OF r;
+                WHERE r.id = %s FOR UPDATE OF r FOR SHARE OF c;
                 """,
                 (str(run_id),),
             ).fetchone()
             if row is None or not row[2]:
                 raise RunNotFoundError("Frozen review packet not found.")
             c_owner_id, submitted_by, stored_hmac = row[4], row[5], row[6]
+            if row[7] == "archived":
+                raise ConflictAppError("Restore the case before reviewing a report.")
             if c_owner_id is not None and UUID(str(c_owner_id)) == actor.user_id:
                 raise ForbiddenActionError("Maker-checker policy: case owner cannot review their own case.")
             if submitted_by is not None and UUID(str(submitted_by)) == actor.user_id:
@@ -389,10 +399,10 @@ class ReviewService:
             row = conn.execute(
                 """
                 SELECT r.status, r.review_status, r.review_packet, r.thread_id,
-                       c.owner_id, r.submitted_by, r.reviewed_by, r.packet_hmac
+                       c.owner_id, r.submitted_by, r.reviewed_by, r.packet_hmac, c.status
                 FROM analysis_runs r
                 JOIN cases c ON c.id = r.case_id
-                WHERE r.id = %s FOR UPDATE OF r;
+                WHERE r.id = %s FOR UPDATE OF r FOR SHARE OF c;
                 """,
                 (str(run_id),),
             ).fetchone()
@@ -401,6 +411,8 @@ class ReviewService:
             packet = row[2]
             thread_id = str(row[3])
             c_owner_id, submitted_by, reviewed_by, stored_hmac = row[4], row[5], row[6], row[7]
+            if row[8] == "archived" and row[1] != "released":
+                raise ConflictAppError("Restore the case before releasing a report.")
             forbidden_actors = {
                 UUID(str(uid)) for uid in (c_owner_id, submitted_by, reviewed_by) if uid is not None
             }
@@ -530,7 +542,7 @@ class ReviewService:
             {
                 "run_id": str(r[0]),
                 "case_id": str(r[1]),
-                "company_name": str(r[2]),
+                "company_name": ((r[6] or {}).get("company_profile") or {}).get("company_name") or str(r[2]),
                 "profile_version": int(r[3]) if r[3] is not None else None,
                 "thread_id": str(r[4]),
                 "review_status": str(r[5]),
@@ -568,7 +580,7 @@ class ReviewService:
             {
                 "run_id": str(r[0]),
                 "case_id": str(r[1]),
-                "company_name": str(r[2]),
+                "company_name": ((r[6] or {}).get("company_profile") or {}).get("company_name") or str(r[2]),
                 "profile_version": int(r[3]) if r[3] is not None else None,
                 "thread_id": str(r[4]),
                 "review_status": str(r[5]),

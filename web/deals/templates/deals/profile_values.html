@@ -1,0 +1,34 @@
+{% with p=record.profile %}
+<p class="muted-note">{{ p.company_name }} · {{ p.ebitda_period|default:"Unknown period" }} {{ p.target_fiscal_year|default_if_none:"" }} · USD{% if p.period_end_date %} · {{ p.period_end_date|date:"Y-m-d" }}{% endif %}</p>
+<dl class="values">
+  <div><dt>Revenue</dt><dd>{{ p.revenue|default_if_none:"Unknown" }}</dd></div>
+  <div><dt>Reported EBITDA</dt><dd>{{ p.reported_ebitda|default_if_none:"Unknown" }}</dd></div>
+  <div><dt>Net adjustments</dt><dd>{% if p.adjustment_schedule %}{{ p.adjustment_schedule.total_adjustments }}{% else %}Unknown{% endif %}</dd></div>
+  <div class="total"><dt>Normalized EBITDA</dt><dd>{{ p.ebitda }}</dd></div>
+  <div><dt>Total debt</dt><dd>{{ p.total_debt|default_if_none:"Unknown" }}</dd></div>
+  <div><dt>Cash</dt><dd>{{ p.cash|default_if_none:"Unknown" }}</dd></div>
+</dl>
+<details>
+  <summary>Adjustment details and other inputs</summary>
+  <p>{{ p.business_description }} · {{ p.industry }} · {{ p.geography }}</p>
+  <dl class="values">
+    {% for item in p.adjustment_schedule.line_items %}
+    <div><dt>{{ item.description }}{% if item.source_note %} · {{ item.source_note }}{% endif %}</dt><dd>{% if item.amount > 0 %}+{% endif %}{{ item.amount }}</dd></div>
+    {% empty %}
+    {% if p.adjustment_schedule %}
+    <div><dt>Owner compensation</dt><dd>{{ p.adjustment_schedule.owner_compensation_adjustment }}</dd></div>
+    <div><dt>Rent</dt><dd>{{ p.adjustment_schedule.rent_adjustment }}</dd></div>
+    <div><dt>Discretionary expenses</dt><dd>{{ p.adjustment_schedule.discretionary_expenses }}</dd></div>
+    <div><dt>Non-recurring charges</dt><dd>{{ p.adjustment_schedule.non_recurring_charges }}</dd></div>
+    <div><dt>Non-recurring income (deducted)</dt><dd>{{ p.adjustment_schedule.non_recurring_income }}</dd></div>
+    {% endif %}
+    {% endfor %}
+    <div><dt>Debt-like items</dt><dd>{{ p.debt_like_items|default_if_none:"Unknown" }}</dd></div>
+    <div><dt>Lease liabilities</dt><dd>{{ p.lease_liabilities|default_if_none:"Unknown" }}</dd></div>
+    <div><dt>Preferred equity</dt><dd>{{ p.preferred_equity|default_if_none:"Unknown" }}</dd></div>
+    <div><dt>Minority interest</dt><dd>{{ p.minority_interest|default_if_none:"Unknown" }}</dd></div>
+    <div><dt>Pension liabilities</dt><dd>{{ p.pension_liabilities|default_if_none:"Unknown" }}</dd></div>
+    <div><dt>Working capital adjustment</dt><dd>{{ p.working_capital_adjustment|default_if_none:"Unknown" }}</dd></div>
+  </dl>
+</details>
+{% endwith %}

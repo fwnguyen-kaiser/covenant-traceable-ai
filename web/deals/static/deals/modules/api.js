@@ -44,13 +44,39 @@ export async function apiFetch(url, options) {
 export function showError(id, msg) {
   const el = document.getElementById(id);
   if (!el) return;
-  if (!msg) {
-    el.style.display = "none";
-    el.textContent = "";
-    return;
-  }
-  el.style.display = "block";
+  el.hidden = !msg;
   el.textContent = msg;
+  if (msg) el.scrollIntoView({ block: "nearest" });
+}
+
+export function exact(value) {
+  if (value == null || value === "") return "Unknown";
+  return String(value).replace(/^[+-]?\d+/, whole => whole.replace(/\B(?=(\d{3})+(?!\d))/g, ","));
+}
+
+export function element(tag, text = "", className = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+
+export function valueRow(list, label, value) {
+  const row = element("div");
+  row.append(element("dt", label), element("dd", value));
+  list.append(row);
+}
+
+export function confirmAction(title, subject, label) {
+  const dialog = document.querySelector("dialog");
+  document.getElementById("confirmation-title").textContent = title;
+  document.getElementById("confirmation-text").textContent = subject;
+  document.getElementById("confirm-action").textContent = label;
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
+  });
 }
 
 export function numOrNull(val) {
@@ -59,15 +85,13 @@ export function numOrNull(val) {
   return Number.isFinite(n) ? n : null;
 }
 
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", notation: "compact",
+  minimumFractionDigits: 0, maximumFractionDigits: 2,
+});
+
 export function formatShortUsd(val) {
-  const n = numOrNull(val);
-  if (n === null) return "N/A";
-  const abs = Math.abs(n);
-  const sign = n < 0 ? "-" : "";
-  if (abs >= 1e9) return sign + "$" + (abs / 1e9).toFixed(2) + "B";
-  if (abs >= 1e6) return sign + "$" + (abs / 1e6).toFixed(2) + "M";
-  if (abs >= 1e3) return sign + "$" + (abs / 1e3).toFixed(0) + "K";
-  return sign + "$" + abs.toFixed(0);
+  return val == null || val === "" ? "Unavailable" : usd.format(val);
 }
 
 export function isImeComposing(event) {

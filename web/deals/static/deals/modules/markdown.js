@@ -98,6 +98,9 @@ export function renderSafeMarkdown(container, markdownText) {
       i += isTableSeparator(lines[i + 1]) ? 2 : 1;
       const wrap = document.createElement("div");
       wrap.className = "paper-table-wrap";
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", "Report table: " + headers.slice(0, 2).join(", "));
       const table = document.createElement("table");
       const thead = document.createElement("thead");
       const htr = document.createElement("tr");
@@ -121,6 +124,9 @@ export function renderSafeMarkdown(container, markdownText) {
         rowCells.forEach((cell) => {
           const td = document.createElement("td");
           appendInlineFormatted(td, cell);
+          if (/^\(?[+−-]?\$?[\d,.]+(?:%|[x×KMB])?\)?$/i.test(td.textContent.trim())) {
+            td.className = "numeric";
+          }
           tr.appendChild(td);
         });
         tbody.appendChild(tr);

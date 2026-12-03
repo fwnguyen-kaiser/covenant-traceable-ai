@@ -1,0 +1,12 @@
+<div class="card list">
+  {% for item in items %}
+  <a class="case-row queue-row" href="/cases/{{ item.case_id }}/?run_id={{ item.run_id }}&amp;section=report">
+    <strong>{{ item.company_name }}</strong>
+    <span>Run {{ item.run_id|slice:":8" }} · v{{ item.profile_version|default:"?" }}</span>
+    <span>{{ item.review_status|title }} · Audit {{ item.audit_verdict|upper }}</span>
+    <strong>Open report</strong>
+  </a>
+  {% empty %}
+  <p>No assigned reports in this queue.</p>
+  {% endfor %}
+</div>
