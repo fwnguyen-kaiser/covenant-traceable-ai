@@ -90,6 +90,15 @@ TEXT_LIST_INTAKE_FIELDS = frozenset({
     "geography_regions",
 })
 
+MAX_COMPANY_NAME_LEN = 200
+MAX_DESCRIPTION_LEN = 2000
+MAX_SCALAR_TEXT_LEN = 500
+MAX_LIST_ITEMS = 25
+MAX_LIST_ITEM_LEN = 120
+MAX_ADJUSTMENT_ITEMS = 25
+MAX_CASES_LIMIT = 200
+MAX_RUNS_LIMIT = 200
+
 STRING_OR_SCALAR_INTAKE_FIELDS = frozenset({
     "company_name",
     "business_description",
@@ -281,6 +290,9 @@ def validate_web_intake_payload(
             if not isinstance(val, list):
                 field_errors["adjustment_items"] = "adjustment_items must be a JSON array."
                 continue
+            if len(val) > MAX_ADJUSTMENT_ITEMS:
+                field_errors["adjustment_items"] = f"At most {MAX_ADJUSTMENT_ITEMS} adjustment items are supported."
+                continue
             clean_items: list[dict[str, Any]] = []
             for idx, item in enumerate(val):
                 if not isinstance(item, dict):
@@ -339,7 +351,14 @@ def validate_web_intake_payload(
             if not isinstance(val, list) or any(not isinstance(el, str) for el in val):
                 field_errors[key] = f"{key} must be a list of strings."
                 continue
-            clean_updates[key] = [el.strip() for el in val if el.strip()]
+            cleaned_list = [el.strip() for el in val if el.strip()]
+            if len(cleaned_list) > MAX_LIST_ITEMS:
+                field_errors[key] = f"{key} exceeds maximum of {MAX_LIST_ITEMS} items."
+                continue
+            if any(len(el) > MAX_LIST_ITEM_LEN for el in cleaned_list):
+                field_errors[key] = f"{key} entries must be at most {MAX_LIST_ITEM_LEN} characters."
+                continue
+            clean_updates[key] = cleaned_list
         else:
             if isinstance(val, (dict, list, bool)):
                 field_errors[key] = f"{key} must be a scalar text or integer value."
@@ -355,7 +374,19 @@ def validate_web_intake_payload(
                     continue
                 clean_updates[key] = yr
             else:
-                clean_updates[key] = val.strip() if isinstance(val, str) else val
+                text_val = val.strip() if isinstance(val, str) else val
+                if isinstance(text_val, str):
+                    cap = (
+                        MAX_COMPANY_NAME_LEN
+                        if key == "company_name"
+                        else MAX_DESCRIPTION_LEN
+                        if key in {"business_description", "revenue_model_note", "one_off_items"}
+                        else MAX_SCALAR_TEXT_LEN
+                    )
+                    if len(text_val) > cap:
+                        field_errors[key] = f"{key} must be at most {cap} characters."
+                        continue
+                clean_updates[key] = text_val
 
     if field_errors:
         raise ValidationAppError("Invalid intake values.", field_errors=field_errors)
@@ -386,9 +417,10 @@ class CaseService:
             actor_id = actor.user_id
 
         clean_name = (company_name or "").strip()
-        if not clean_name:
+        if not clean_name or len(clean_name) > MAX_COMPANY_NAME_LEN:
             raise ValidationAppError(
-                "Company name is required.", field_errors={"company_name": "Company name is required."}
+                f"Company name is required (1-{MAX_COMPANY_NAME_LEN} chars).",
+                field_errors={"company_name": f"Company name is required (max {MAX_COMPANY_NAME_LEN} chars)."},
             )
         if management_mode not in {"legacy_cli", "web_managed"}:
             raise ValidationAppError("Unsupported management_mode.")
@@ -458,21 +490,24 @@ class CaseService:
         *,
         search: str | None = None,
         status_filter: str | None = None,
+        limit: int = MAX_CASES_LIMIT,
     ) -> list[CaseRecord]:
         """List strictly cases the authenticated actor owns or holds membership on."""
         actor.ensure_active()
+        bounded_limit = min(max(int(limit), 1), MAX_CASES_LIMIT)
         clauses = [
             "(c.owner_id = %s OR EXISTS (SELECT 1 FROM case_memberships m WHERE m.case_id = c.id AND m.user_id = %s))"
         ]
         params: list[Any] = [str(actor.user_id), str(actor.user_id)]
         if search and search.strip():
             clauses.append("c.company_name ILIKE %s")
-            params.append(f"%{search.strip()}%")
+            params.append(f"%{search.strip()[:120]}%")
         if status_filter in {"active", "archived"}:
             clauses.append("c.status = %s")
             params.append(status_filter)
 
         where_sql = " AND ".join(clauses)
+        params.append(bounded_limit)
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             rows = conn.execute(
                 f"""
@@ -480,7 +515,8 @@ class CaseService:
                        c.created_at, c.updated_at, c.archived_at
                 FROM cases c
                 WHERE {where_sql}
-                ORDER BY c.updated_at DESC, c.created_at DESC;
+                ORDER BY c.updated_at DESC, c.created_at DESC
+                LIMIT %s;
                 """,
                 tuple(params),
             ).fetchall()
@@ -669,8 +705,11 @@ class CaseService:
         if access.case_status == "archived":
             raise ConflictAppError("Archived cases must be restored before editing.")
         clean_name = (company_name or "").strip()
-        if not clean_name:
-            raise ValidationAppError("Company name is required.", field_errors={"company_name": "Required."})
+        if not clean_name or len(clean_name) > MAX_COMPANY_NAME_LEN:
+            raise ValidationAppError(
+                f"Company name is required (max {MAX_COMPANY_NAME_LEN} chars).",
+                field_errors={"company_name": f"Required (max {MAX_COMPANY_NAME_LEN} chars)."},
+            )
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             conn.execute(
                 "UPDATE cases SET company_name = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s;",
@@ -771,10 +810,11 @@ class CaseService:
             conn.execute("DELETE FROM cases WHERE id = %s;", (str(case_id),))
             conn.commit()
 
-    def list_runs(self, case_id: UUID, *, actor: ActorContext | None = None) -> list[dict[str, Any]]:
+    def list_runs(self, case_id: UUID, *, actor: ActorContext | None = None, limit: int = MAX_RUNS_LIMIT) -> list[dict[str, Any]]:
         """List analysis runs belonging to a single case ordered newest first."""
         if actor is not None:
             self.authz.require_can_view_case(actor, case_id)
+        bounded_limit = min(max(int(limit), 1), MAX_RUNS_LIMIT)
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             with conn.cursor() as cur:
                 exists = cur.execute("SELECT 1 FROM cases WHERE id = %s;", (str(case_id),)).fetchone()
@@ -788,9 +828,10 @@ class CaseService:
                     FROM analysis_runs r
                     LEFT JOIN company_profiles p ON p.id = r.profile_id
                     WHERE r.case_id = %s
-                    ORDER BY r.started_at DESC;
+                    ORDER BY r.started_at DESC
+                    LIMIT %s;
                     """,
-                    (str(case_id),),
+                    (str(case_id), bounded_limit),
                 ).fetchall()
         return [
             {

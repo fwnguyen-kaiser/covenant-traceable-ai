@@ -22,7 +22,27 @@ from covenant_ai.app.errors import (
     RunNotFoundError,
     ValidationAppError,
 )
+from covenant_ai.app.telemetry import emit_security_event
 from covenant_ai.domain.evidence import inspect_v2_packet_remediation_warnings
+
+MAX_REVIEW_COMMENT_LEN = 2000
+
+
+def _fail_integrity(
+    message: str,
+    *,
+    reason_code: str,
+    run_id: UUID | str | None = None,
+    digest: str | None = None,
+) -> ConflictAppError:
+    emit_security_event(
+        "integrity_verification_failed",
+        outcome="failed",
+        run_id=str(run_id) if run_id else None,
+        digest_prefix=str(digest)[:16] if digest else None,
+        reason_code=reason_code,
+    )
+    return ConflictAppError(message)
 from covenant_ai.providers.postgres_repo import (
     PostgresCaseRepository,
     compute_client_report_hmac,
@@ -194,9 +214,19 @@ class ReviewService:
         stored_hash = str(row[5])
         actual_hash = content_sha256_hash(str(row[4]))
         if not hmac.compare_digest(actual_hash, stored_hash):
-            raise ConflictAppError("Client report integrity check failed: stored bytes do not match hash.")
+            raise _fail_integrity(
+                "Client report integrity check failed: stored bytes do not match hash.",
+                reason_code="client_report_hash_mismatch",
+                run_id=run_id,
+                digest=packet_digest,
+            )
         if not hmac.compare_digest(stored_hash, live_hash):
-            raise ConflictAppError("Client report integrity check failed: rendered artifact changed.")
+            raise _fail_integrity(
+                "Client report integrity check failed: rendered artifact changed.",
+                reason_code="client_report_render_drift",
+                run_id=run_id,
+                digest=packet_digest,
+            )
         try:
             return verify_client_report_hmac(
                 run_id,
@@ -207,7 +237,12 @@ class ReviewService:
                 require_verified=require_hmac,
             )
         except ValueError as exc:
-            raise ConflictAppError(str(exc)) from exc
+            raise _fail_integrity(
+                str(exc),
+                reason_code="client_report_hmac_failed",
+                run_id=run_id,
+                digest=packet_digest,
+            ) from exc
 
     @staticmethod
     def _describe_client_status(
@@ -690,7 +725,11 @@ class ReviewService:
         ]
         chain_status = _verify_review_event_chain(ev_rows, str(run_id))
         if chain_status == "broken":
-            raise ConflictAppError("Review event audit chain verification failed (possible DB tampering).")
+            raise _fail_integrity(
+                "Review event audit chain verification failed (possible DB tampering).",
+                reason_code="review_chain_broken",
+                run_id=run_id,
+            )
         out = {
             **packet,
             "review_status": review_status,
@@ -809,6 +848,11 @@ class ReviewService:
         case_id = self.authz.resolve_case_id_for_run(run_id)
         self.authz.require_can_review_report(actor, case_id)
         clean_comment = (comment or "").strip()
+        if len(clean_comment) > MAX_REVIEW_COMMENT_LEN:
+            raise ValidationAppError(
+                f"Review comment must be at most {MAX_REVIEW_COMMENT_LEN} characters.",
+                field_errors={"comment": f"Maximum {MAX_REVIEW_COMMENT_LEN} characters allowed."},
+            )
         if not approved and not clean_comment:
             raise ValidationAppError(
                 "A reason comment is required when requesting changes.",
@@ -1269,6 +1313,11 @@ class ReviewService:
         case_id = self.authz.resolve_case_id_for_run(run_id)
         self.authz.require_can_review_report(actor, case_id)
         clean_comment = (comment or "").strip()
+        if len(clean_comment) > MAX_REVIEW_COMMENT_LEN:
+            raise ValidationAppError(
+                f"Review comment must be at most {MAX_REVIEW_COMMENT_LEN} characters.",
+                field_errors={"comment": f"Maximum {MAX_REVIEW_COMMENT_LEN} characters allowed."},
+            )
         if not approved and not clean_comment:
             raise ValidationAppError(
                 "A reason comment is required when requesting changes.",
@@ -1515,7 +1564,12 @@ class ReviewService:
                 try:
                     verify_stored_packet_hmac(run_id, live_digest, row[3], require_verified=True)
                 except ValueError as exc:
-                    raise ConflictAppError(str(exc)) from exc
+                    raise _fail_integrity(
+                        str(exc),
+                        reason_code="packet_hmac_failed",
+                        run_id=run_id,
+                        digest=live_digest,
+                    ) from exc
 
             ev_rows = conn.execute(
                 """

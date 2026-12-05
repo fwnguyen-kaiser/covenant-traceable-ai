@@ -240,6 +240,15 @@ CREATE TABLE IF NOT EXISTS client_report_versions (
 );
 CREATE INDEX IF NOT EXISTS idx_client_reports_run ON client_report_versions(run_id, client_version DESC);
 
+CREATE TABLE IF NOT EXISTS auth_login_attempts (
+    scope_key VARCHAR(128) PRIMARY KEY,
+    scope_type VARCHAR(20) NOT NULL CHECK (scope_type IN ('account', 'ip')),
+    failed_count INT NOT NULL DEFAULT 0,
+    first_failed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_failed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    locked_until TIMESTAMPTZ
+);
+
 CREATE TABLE IF NOT EXISTS run_commands (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     run_id UUID NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,

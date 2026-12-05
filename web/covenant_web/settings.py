@@ -33,9 +33,10 @@ _INSECURE_SECRET_SHA256 = frozenset({
 def _resolve_required_secret_key() -> str:
     raw = (_read_env_var("DJANGO_SECRET_KEY") or "").strip()
     raw_hash = hashlib.sha256(raw.lower().encode("utf-8")).hexdigest()
-    if not raw or raw_hash in _INSECURE_SECRET_SHA256 or len(raw) < 16:
+    if not raw or raw_hash in _INSECURE_SECRET_SHA256 or len(raw) < 32:
         raise ImproperlyConfigured(
-            "DJANGO_SECRET_KEY must be set to a strong non-placeholder secret (at least 16 chars) "
+            "DJANGO_SECRET_KEY must be set to a strong non-placeholder secret (at least 32 chars; "
+            "run 'python web/manage.py generate_local_secrets' to mint 64-char keys) "
             "in the environment or workspace .env."
         )
     return raw
@@ -43,7 +44,8 @@ def _resolve_required_secret_key() -> str:
 
 SECRET_KEY = _resolve_required_secret_key()
 DEBUG = (_read_env_var("DJANGO_DEBUG") or "0") == "1"
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", "testserver"]
+_IS_TEST_RUNTIME = "pytest" in sys.modules or (len(sys.argv) > 1 and sys.argv[1] == "test")
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"] + (["testserver"] if _IS_TEST_RUNTIME else [])
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -63,6 +65,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "covenant_web.middleware.SecurityHeadersAndRateLimitMiddleware",
 ]
 
 ROOT_URLCONF = "covenant_web.urls"
@@ -121,7 +124,15 @@ LOGOUT_REDIRECT_URL = "/login/"
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SAMESITE = "Lax"
-SESSION_COOKIE_SECURE = (_read_env_var("DJANGO_SECURE_COOKIES") or "0") == "1"
+PUBLIC_TLS_ENABLED = (_read_env_var("COVENANT_PUBLIC_TLS") or "0") == "1"
+SESSION_COOKIE_SECURE = PUBLIC_TLS_ENABLED or ((_read_env_var("DJANGO_SECURE_COOKIES") or "0") == "1")
 CSRF_COOKIE_SECURE = SESSION_COOKIE_SECURE
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
+DATA_UPLOAD_MAX_MEMORY_SIZE = 512 * 1024
+
+if PUBLIC_TLS_ENABLED:
+    SECURE_SSL_REDIRECT = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

@@ -12,7 +12,7 @@
 <section class="card admin-panel" id="users">
   <h2 id="users-table-heading">Users</h2>
   <details><summary>Create user</summary>
-  <form id="admin-create-user" style="margin-bottom:14px;">
+  <form id="admin-create-user" class="admin-create-form">
     <div class="form-grid-2">
       <div>
         <label for="adm_email">Email</label>
@@ -29,7 +29,7 @@
     </div>
     <label for="adm_password">Initial Password (min 8 chars)</label>
     <input id="adm_password" type="password" minlength="8" autocomplete="new-password" required>
-    <button type="submit" style="margin-top:10px;">Create user</button>
+    <button type="submit" class="mt-2">Create user</button>
   </form></details>
   <div tabindex="0" role="region" aria-labelledby="users-table-heading" class="table-wrapper thin-scroll">
     <table>
@@ -83,13 +83,13 @@
               {% for u in users %}{% if u.is_active %}<option value="{{ u.user_id }}">{{ u.email }}</option>{% endif %}{% endfor %}
             </select>
             <label class="visually-hidden" for="assign-role-{{ c.case_id }}">Select role</label>
-            <select id="assign-role-{{ c.case_id }}" style="margin-top:4px;">
+            <select id="assign-role-{{ c.case_id }}" class="mt-1">
               <option value="">Choose a role</option>
               <option value="analyst">Analyst</option>
               <option value="reviewer">Reviewer</option>
               <option value="release_admin">Release admin</option>
             </select>
-            <button type="button" class="btn-sm" style="margin-top:6px;" data-admin-assign-case="{{ c.case_id }}">Assign</button>
+            <button type="button" class="btn-sm mt-1" data-admin-assign-case="{{ c.case_id }}">Assign</button>
           </td>
         </tr>
         {% endfor %}

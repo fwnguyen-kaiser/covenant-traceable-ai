@@ -416,7 +416,7 @@ class AdminIdentityService:
             clauses.append("l.entity_id = %s")
             params.append(str(entity_id))
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(min(max(limit, 1), 500))
+        params.append(min(max(int(limit), 1), 200))
 
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
             rows = conn.execute(

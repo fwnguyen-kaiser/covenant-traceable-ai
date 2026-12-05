@@ -4,12 +4,13 @@ from __future__ import annotations
 import functools
 import json
 import os
+import urllib.parse
 from typing import Any
 from uuid import UUID
 
 from django.contrib.auth import login, logout
 from django.http import HttpRequest, HttpResponse, JsonResponse
-from django.views.decorators.csrf import ensure_csrf_cookie
+from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods
 
 from covenant_ai.app.admin import AdminIdentityService
@@ -21,21 +22,28 @@ from covenant_ai.app.errors import (
     ConflictAppError,
     ForbiddenActionError,
     NotFoundAppError,
+    PayloadTooLargeAppError,
+    RateLimitAppError,
     ValidationAppError,
     VersionConflictError,
 )
 from covenant_ai.app.exports import render_json_report, render_markdown_report, render_xlsx_bytes
 from covenant_ai.app.reviews import ReviewService
 from covenant_ai.app.runs import ensure_local_db_url
+from covenant_ai.app.telemetry import emit_security_event
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
 
 from deals.auth_service import (
-    authenticate_web_credentials,
+    GENERIC_LOGIN_ERROR,
+    authenticate_with_throttle,
     load_request_actor,
     provision_web_user,
     set_user_release_capability,
     update_user_role_and_status,
 )
+
+MAX_JSON_BODY_BYTES = 262_144
+MAX_CSP_REPORT_BYTES = 16_384
 
 
 def _db_url() -> str:
@@ -49,6 +57,8 @@ def _repo() -> PostgresCaseRepository:
 def _parse_json(request: HttpRequest) -> dict[str, Any]:
     if not request.body:
         return {}
+    if len(request.body) > MAX_JSON_BODY_BYTES:
+        raise PayloadTooLargeAppError(f"Request body exceeds maximum size ({MAX_JSON_BODY_BYTES} bytes).")
     try:
         data = json.loads(request.body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -89,6 +99,12 @@ def api_view(methods: list[str], *, require_auth: bool = True):
                 return JsonResponse({"error": str(exc)}, status=403)
             except NotFoundAppError as exc:
                 return JsonResponse({"error": str(exc)}, status=404)
+            except PayloadTooLargeAppError as exc:
+                return JsonResponse({"error": str(exc)}, status=413)
+            except RateLimitAppError as exc:
+                resp = JsonResponse({"error": str(exc)}, status=429)
+                resp["Retry-After"] = str(exc.retry_after_s)
+                return resp
             except ValidationAppError as exc:
                 return JsonResponse(
                     {"error": str(exc), "field_errors": exc.field_errors},
@@ -105,16 +121,67 @@ def api_view(methods: list[str], *, require_auth: bool = True):
 def api_login(request: HttpRequest) -> JsonResponse:
     try:
         data = _parse_json(request)
+    except PayloadTooLargeAppError as exc:
+        return JsonResponse({"error": str(exc)}, status=413)
     except ValidationAppError as exc:
         return JsonResponse({"error": str(exc)}, status=400)
     email = str(data.get("email") or data.get("username") or "").strip().lower()
     password = str(data.get("password") or "")
-    user = authenticate_web_credentials(request, email, password)
+    user, retry_after = authenticate_with_throttle(request, email, password, db_url=_db_url())
+    if retry_after is not None:
+        resp = JsonResponse({"error": GENERIC_LOGIN_ERROR}, status=429)
+        resp["Retry-After"] = str(retry_after)
+        return resp
     if user is None:
-        return JsonResponse({"error": "Invalid credentials or inactive/unverified account."}, status=401)
+        return JsonResponse({"error": GENERIC_LOGIN_ERROR}, status=401)
     login(request, user)
     actor = load_request_actor(user, _db_url())
     return JsonResponse(_serialize_actor(actor))
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_csp_report(request: HttpRequest) -> HttpResponse:
+    """Receive same-origin report-only CSP reports locally and record redacted metadata only."""
+    if not request.body or len(request.body) > MAX_CSP_REPORT_BYTES:
+        return HttpResponse(status=204)
+    try:
+        raw_obj = json.loads(request.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return HttpResponse(status=204)
+
+    report: dict[str, Any] = {}
+    if isinstance(raw_obj, dict):
+        inner = raw_obj.get("csp-report")
+        if isinstance(inner, dict):
+            report = inner
+        elif isinstance(raw_obj.get("body"), dict):
+            report = raw_obj["body"]
+        else:
+            report = raw_obj
+    elif isinstance(raw_obj, list) and raw_obj and isinstance(raw_obj[0], dict):
+        first = raw_obj[0]
+        report = first.get("body") if isinstance(first.get("body"), dict) else first
+
+    doc_uri = str(report.get("document-uri") or report.get("documentURL") or "")
+    blocked_uri = str(report.get("blocked-uri") or report.get("blockedURL") or "")
+    doc_path = urllib.parse.urlsplit(doc_uri).path or "/"
+    blocked_parsed = urllib.parse.urlsplit(blocked_uri)
+    blocked_origin = (
+        f"{blocked_parsed.scheme}://{blocked_parsed.netloc}"
+        if blocked_parsed.scheme and blocked_parsed.netloc
+        else (blocked_uri.split(":", 1)[0][:32] if blocked_uri else "none")
+    )
+    emit_security_event(
+        "csp_violation_redacted",
+        outcome="recorded",
+        correlation_id=getattr(request, "correlation_id", None),
+        violated_directive=str(report.get("violated-directive") or report.get("effectiveDirective") or "unknown")[:80],
+        effective_directive=str(report.get("effective-directive") or report.get("effectiveDirective") or "unknown")[:80],
+        blocked_origin=blocked_origin,
+        document_path=doc_path[:120],
+    )
+    return HttpResponse(status=204)
 
 
 @require_http_methods(["POST"])
@@ -591,10 +658,18 @@ def api_admin_audit_logs(request: HttpRequest, actor: ActorContext) -> JsonRespo
             entity_uuid = UUID(entity_id_raw)
         except ValueError as exc:
             raise ValidationAppError("Invalid entity_id UUID filter.") from exc
+    raw_limit = request.GET.get("limit")
+    limit_val = 100
+    if raw_limit is not None and raw_limit.strip():
+        try:
+            limit_val = int(raw_limit.strip())
+        except ValueError as exc:
+            raise ValidationAppError("Invalid limit parameter.", field_errors={"limit": "Integer required."}) from exc
     logs = AdminIdentityService(_db_url()).list_audit_logs(
         action=request.GET.get("action") or None,
         entity_type=request.GET.get("entity_type") or None,
         entity_id=entity_uuid,
+        limit=limit_val,
     )
     return JsonResponse({"audit_logs": logs})
 

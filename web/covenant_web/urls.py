@@ -23,6 +23,7 @@ urlpatterns = [
     # JSON REST API routes
     path("api/login", api_views.api_login, name="api_login"),
     path("api/logout", api_views.api_logout, name="api_logout"),
+    path("api/csp-report", api_views.api_csp_report, name="api_csp_report"),
     path("api/me", api_views.api_me, name="api_me"),
     path("api/cases", api_views.api_cases, name="api_cases"),
     path("api/cases/<uuid:case_id>", api_views.api_case_detail, name="api_case_detail"),

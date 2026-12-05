@@ -10,10 +10,23 @@ import psycopg
 
 from covenant_ai.app.authz import ActorContext, AuthorizationService
 from covenant_ai.app.cases import CaseService, validate_web_intake_payload
-from covenant_ai.app.errors import ConflictAppError, RunNotFoundError, ValidationAppError
+from covenant_ai.app.errors import (
+    ConflictAppError,
+    RateLimitAppError,
+    RunNotFoundError,
+    ValidationAppError,
+)
 from covenant_ai.app.runs import ValuationRunnerService
+from covenant_ai.app.telemetry import emit_security_event
 from covenant_ai.domain.intake import create_company_profile_from_intake
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
+
+MAX_CHAT_ANSWER_CHARS = 4000
+MAX_CLIENT_MSG_ID_CHARS = 128
+MAX_ACTIVE_RUNS_PER_ACTOR = 5
+MAX_RUN_STARTS_PER_WINDOW = 20
+RUN_RATE_WINDOW_SECONDS = 600
+MAX_CHAT_HISTORY_LIMIT = 200
 
 
 def _prompt_to_body(action: str, payload: dict[str, Any]) -> str:
@@ -123,6 +136,55 @@ class AgentChatService:
         ).fetchone()
         return _row_to_msg(row)
 
+    def _enforce_run_start_budget(self, actor: ActorContext) -> None:
+        """Limit concurrent active runs and per-window run starts per actor."""
+        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
+            active_cnt = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM analysis_runs r
+                JOIN audit_logs l
+                  ON l.entity_type = 'analysis_runs' AND l.entity_id = r.id AND l.action = 'run_started'
+                WHERE r.status = 'running' AND l.actor_id = %s;
+                """,
+                (str(actor.user_id),),
+            ).fetchone()[0]
+            if int(active_cnt or 0) >= MAX_ACTIVE_RUNS_PER_ACTOR:
+                emit_security_event(
+                    "run_rate_limited",
+                    outcome="throttled",
+                    actor_id=str(actor.user_id),
+                    reason_code="active_runs_cap_reached",
+                    attempt_count=int(active_cnt or 0),
+                )
+                raise RateLimitAppError(
+                    f"Maximum active runs ({MAX_ACTIVE_RUNS_PER_ACTOR}) reached; complete or pause existing runs first.",
+                    retry_after_s=30,
+                )
+            recent_cnt = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM audit_logs
+                WHERE actor_id = %s
+                  AND entity_type = 'analysis_runs'
+                  AND action = 'run_started'
+                  AND created_at >= CURRENT_TIMESTAMP - make_interval(secs => %s);
+                """,
+                (str(actor.user_id), RUN_RATE_WINDOW_SECONDS),
+            ).fetchone()[0]
+            if int(recent_cnt or 0) >= MAX_RUN_STARTS_PER_WINDOW:
+                emit_security_event(
+                    "run_rate_limited",
+                    outcome="throttled",
+                    actor_id=str(actor.user_id),
+                    reason_code="run_start_window_cap_reached",
+                    attempt_count=int(recent_cnt or 0),
+                )
+                raise RateLimitAppError(
+                    "Run start rate limit reached; wait a moment before starting additional runs.",
+                    retry_after_s=60,
+                )
+
     def start_run_for_case(
         self,
         actor: ActorContext,
@@ -156,6 +218,8 @@ class AgentChatService:
             profile_id = case_rec.latest_profile.profile_id
         else:
             raise ValidationAppError("Create or supply target profile details before starting a run.")
+
+        self._enforce_run_start_budget(actor)
 
         step = self.runner.start_run(
             intake_answers=answers,
@@ -377,6 +441,14 @@ class AgentChatService:
                 (str(actor.user_id), str(run_id), json.dumps({"status": rec.status})),
             )
             conn2.commit()
+        emit_security_event(
+            "run_recovery_completed",
+            outcome="ok",
+            actor_id=str(actor.user_id),
+            case_id=str(case_id),
+            run_id=str(run_id),
+            recovery_status=rec.status,
+        )
         return self.get_run_chat_state(actor, run_id)
 
     def _build_studio_metadata(
@@ -500,10 +572,20 @@ class AgentChatService:
     ) -> dict[str, Any]:
         """Execute one idempotent chat turn reconciled cleanly against LangGraph checkpoints."""
         clean_cmid = (client_message_id or "").strip()
-        if not clean_cmid:
+        if not clean_cmid or len(clean_cmid) > MAX_CLIENT_MSG_ID_CHARS:
             raise ValidationAppError(
-                "client_message_id is required.",
-                field_errors={"client_message_id": "Required for idempotent turn delivery."},
+                f"client_message_id is required (max {MAX_CLIENT_MSG_ID_CHARS} chars).",
+                field_errors={"client_message_id": "Valid client_message_id required."},
+            )
+        if isinstance(answer, str) and len(answer) > MAX_CHAT_ANSWER_CHARS:
+            raise ValidationAppError(
+                f"Answer text exceeds maximum length ({MAX_CHAT_ANSWER_CHARS} chars).",
+                field_errors={"answer": f"Keep response within {MAX_CHAT_ANSWER_CHARS} characters."},
+            )
+        if len(json.dumps(answer, default=str)) > MAX_CHAT_ANSWER_CHARS * 4:
+            raise ValidationAppError(
+                "Answer payload exceeds bounded size.",
+                field_errors={"answer": "Answer payload too large."},
             )
 
         case_id = self.authz.resolve_case_id_for_run(run_id)

@@ -10,7 +10,12 @@ from typing import Any
 import openpyxl
 from openpyxl.styles import Font
 
+from covenant_ai.app.errors import PayloadTooLargeAppError
+
 EXCEL_MAX_SIG_DIGITS = 15
+MAX_EXPORT_MD_CHARS = 2_000_000
+MAX_EXPORT_JSON_CHARS = 5_000_000
+MAX_EXPORT_SOURCE_ROWS = 5_000
 
 
 def format_packet_banner(packet: dict[str, Any]) -> str:
@@ -25,12 +30,18 @@ def render_markdown_report(packet: dict[str, Any]) -> str:
     """Build exportable Markdown directly from a frozen review packet."""
     banner = format_packet_banner(packet)
     explanation = str(packet.get("explanation") or "")
-    return f"{banner}\n\n{explanation}" if explanation else banner
+    rendered = f"{banner}\n\n{explanation}" if explanation else banner
+    if len(rendered) > MAX_EXPORT_MD_CHARS:
+        raise PayloadTooLargeAppError(f"Markdown export exceeds {MAX_EXPORT_MD_CHARS} characters.")
+    return rendered
 
 
 def render_json_report(packet: dict[str, Any]) -> str:
     """Serialize a frozen review packet deterministically to JSON."""
-    return json.dumps(packet, ensure_ascii=False, indent=2)
+    serialized = json.dumps(packet, ensure_ascii=False, indent=2)
+    if len(serialized) > MAX_EXPORT_JSON_CHARS:
+        raise PayloadTooLargeAppError(f"JSON export exceeds {MAX_EXPORT_JSON_CHARS} characters.")
+    return serialized
 
 
 def _assign_safe_text(cell: Any, value: str | None) -> None:
@@ -200,7 +211,10 @@ def render_xlsx_bytes(packet: dict[str, Any]) -> bytes:
     for cell in ws_src[1]:
         cell.font = header_font
 
-    for src in (packet.get("sources") or []):
+    sources_list = packet.get("sources") or []
+    if len(sources_list) > MAX_EXPORT_SOURCE_ROWS:
+        raise PayloadTooLargeAppError(f"Workbook source row count exceeds {MAX_EXPORT_SOURCE_ROWS}.")
+    for src in sources_list:
         r_idx = ws_src.max_row + 1
         _assign_safe_text(ws_src.cell(row=r_idx, column=1), src.get("snapshot_id"))
         _assign_safe_text(ws_src.cell(row=r_idx, column=2), src.get("id"))
