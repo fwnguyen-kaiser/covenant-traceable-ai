@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Any
 
 import psycopg
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
 from covenant_ai.domain.evidence import FailureStage, MethodologyVersion, normalize_method_version
@@ -25,7 +26,7 @@ def _trace(node: str, status: str, detail: str) -> list[dict[str, str]]:
     return [{"node": node, "status": status, "detail": detail}]
 
 
-def confirm_industry_node(state: ValuationState) -> dict[str, Any]:
+def confirm_industry_node(state: ValuationState, config: RunnableConfig = None) -> dict[str, Any]:
     """HITL checkpoint 1: pause for user to confirm or edit proposed industry enum.
 
     Pure interrupt() loop (no LLM call inside). Surfaces read-only EBITDA & provenance summary.
@@ -87,11 +88,13 @@ def confirm_industry_node(state: ValuationState) -> dict[str, Any]:
                     updated_biz = replace(updated_biz, sector=confirmed, sub_industry=new_sub)
 
                 new_prov = dict(profile.inference_provenance)
+                if updated_biz is not None and not updated_biz.sub_industry:
+                    new_prov.pop("sub_industry", None)
                 confirmed_fi = FieldInference(
                     field_name="industry",
                     value=confirmed,
                     confidence=1.0,
-                    evidence_quote="confirmed in HITL confirm_industry",
+                    evidence_quote=confirmed,
                     quote_verified=True,
                     source=InferenceSource.USER_CONFIRMED,
                 )
@@ -105,8 +108,7 @@ def confirm_industry_node(state: ValuationState) -> dict[str, Any]:
                         "inconsistencies": updated_inc,
                     }
                 )
-                state_prov = dict(state.get("intake_provenance") or {})
-                state_prov.update({key: item.model_dump(mode="json") for key, item in new_prov.items()})
+                state_prov = {key: item.model_dump(mode="json") for key, item in new_prov.items()}
                 updates["intake_provenance"] = state_prov
                 if state.get("intake_answers"):
                     corrected = dict(state["intake_answers"])
@@ -120,7 +122,8 @@ def confirm_industry_node(state: ValuationState) -> dict[str, Any]:
                 )
             updates["review_decisions"] = [
                 *(state.get("review_decisions") or []),
-                {"action": "industry_confirmed", "decision": confirmed},
+                {"action": "industry_confirmed", "decision": confirmed,
+                 "actor": (config or {}).get("configurable", {}).get("reply_actor", "local")},
             ]
             updates["trace_steps"] = _trace("confirm_industry", "ok", f"Confirmed industry: {confirmed}")
             return updates

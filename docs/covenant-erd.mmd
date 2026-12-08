@@ -1,19 +1,22 @@
 erDiagram
-  USER ||--o{ CASE : owns
+  %% Selected domain records. Django, checkpoint and login-throttle tables are outside this view.
+  %% Baseline and origin UUIDs record lineage without a database foreign key.
+  USER o|--o{ CASE : owns
   USER ||--o{ CASE_MEMBERSHIP : "assigned as"
   CASE ||--o{ CASE_MEMBERSHIP : grants
-  USER ||--o{ AUDIT_LOG : acts
-  CASE ||--o{ COMPANY_PROFILE : versions
-  CASE ||--o{ ANALYSIS_RUN : executes
-  COMPANY_PROFILE ||--o{ ANALYSIS_RUN : "frozen profile"
+  USER o|--o{ AUDIT_LOG : acts
+  CASE o|--o{ COMPANY_PROFILE : versions
+  CASE o|--o{ ANALYSIS_RUN : executes
+  COMPANY_PROFILE o|--o{ ANALYSIS_RUN : "frozen profile"
   ANALYSIS_RUN ||--o{ PEER_CANDIDATE : scores
-  ANALYSIS_RUN ||--o{ FINANCIAL_DATAPOINT : freezes
-  ANALYSIS_RUN ||--o| VALUATION_RESULT : produces
+  ANALYSIS_RUN o|--o{ FINANCIAL_DATAPOINT : freezes
+  ANALYSIS_RUN o|--o| VALUATION_RESULT : produces
   ANALYSIS_RUN ||--o| REPORT_APPROVAL : "releases digest"
   ANALYSIS_RUN ||--o{ REPORT_REVIEW_EVENT : tracks
   ANALYSIS_RUN ||--o{ RUN_COMMAND : "deduplicates turns"
   ANALYSIS_RUN ||--o{ CHAT_MESSAGE : logs
-  PEER_COMPANY ||..o{ PEER_CANDIDATE : "referenced ticker"
+  ANALYSIS_RUN ||--o{ CLIENT_REPORT_VERSION : versions
+  PEER_COMPANY o|..o{ PEER_CANDIDATE : "referenced ticker"
 
   USER {
     uuid id PK
@@ -23,7 +26,7 @@ erDiagram
     boolean is_active
     boolean can_release_report
     boolean credentials_verified
-    bigint django_user_id "1:1 link to Django auth_user"
+    bigint django_user_id UK "logical link to Django identity"
     timestamp created_at
   }
   CASE {
@@ -39,7 +42,7 @@ erDiagram
   }
   CASE_MEMBERSHIP {
     uuid id PK
-    uuid case_id FK
+    uuid case_id FK "unique with user_id"
     uuid user_id FK
     string role "analyst | reviewer | release_admin"
     uuid assigned_by FK
@@ -66,6 +69,7 @@ erDiagram
     string review_status "draft | submitted | reviewed | changes_requested | released"
     string thread_id "unique LangGraph thread_id"
     jsonb review_packet "frozen packet + lineage + sources + method_version"
+    text packet_hmac
     uuid submitted_by FK
     uuid reviewed_by FK
     uuid released_by FK
@@ -137,7 +141,11 @@ erDiagram
     string prompt_version
   }
   REPORT_APPROVAL {
-    uuid run_id PK
+    uuid run_id PK, FK
+    text packet_hmac
+    int client_version
+    text client_content_hash
+    text client_content_hmac
     text digest "SHA-256 of canonical review_packet"
     text reviewer_sid
     uuid actor_id FK
@@ -149,10 +157,31 @@ erDiagram
     uuid run_id FK
     string stage "submitted | reviewed | changes_requested | released"
     text digest
+    int client_version
+    text client_content_hash
+    int chain_seq
+    text prev_event_hash
+    text event_hash
     uuid actor_id FK
     string actor_type "web_user | windows_sid"
     text comment
     timestamptz created_at
+  }
+  CLIENT_REPORT_VERSION {
+    uuid id PK
+    uuid run_id FK
+    int client_version "unique with run_id"
+    text packet_digest
+    string renderer_version
+    jsonb model_payload
+    text content_md
+    text content_hash
+    text content_hmac
+    string status
+    uuid created_by FK
+    uuid submitted_by FK
+    uuid reviewed_by FK
+    uuid released_by FK
   }
   RUN_COMMAND {
     uuid id PK

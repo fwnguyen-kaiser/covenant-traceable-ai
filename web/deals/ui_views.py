@@ -19,7 +19,7 @@ from covenant_ai.app.runs import ensure_local_db_url
 from covenant_ai.domain.industry import Industry
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
 
-from deals.auth_service import authenticate_web_credentials, load_request_actor
+from deals.auth_service import GENERIC_LOGIN_ERROR, authenticate_with_throttle, load_request_actor
 
 
 def _db_url() -> str:
@@ -53,11 +53,15 @@ def login_view(request: HttpRequest) -> HttpResponse:
     if request.method == "POST":
         email = request.POST.get("email", "")
         password = request.POST.get("password", "")
-        user = authenticate_web_credentials(request, email, password)
+        user, retry_after = authenticate_with_throttle(request, email, password, db_url=_db_url())
+        if retry_after is not None:
+            resp = render(request, "deals/login.html", {"error": GENERIC_LOGIN_ERROR}, status=429)
+            resp["Retry-After"] = str(retry_after)
+            return resp
         if user is not None:
             login(request, user)
             return redirect("/")
-        error = "Invalid email or password, or account locked / awaiting activation."
+        error = GENERIC_LOGIN_ERROR
     return render(request, "deals/login.html", {"error": error})
 
 

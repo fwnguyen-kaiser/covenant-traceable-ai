@@ -185,7 +185,7 @@ function initCaseDetail(caseId, runId) {
       location.replace("?run_id=" + encodeURIComponent(runId));
       return;
     }
-    renderChatStudio({ data, canEdit, send });
+    renderChatStudio({ data, canEdit, send, recover });
     reportButton.disabled = !data.has_packet;
     if (data.has_packet) {
       if (advanced && !byId("agent").hidden) select("report");
@@ -200,6 +200,18 @@ function initCaseDetail(caseId, runId) {
         target.tabIndex = -1;
         target.focus();
       }
+    }
+  }
+  async function recover(btn) {
+    showError("chat-error", "");
+    btn.disabled = true;
+    byId("run-status").textContent = "Recovering run…";
+    try {
+      const result = await apiFetch(endpoint + "/recover", { method: "POST" });
+      await render(result, true);
+    } catch (err) {
+      btn.disabled = false;
+      showError("chat-error", err.message);
     }
   }
   async function send(btn, body) {

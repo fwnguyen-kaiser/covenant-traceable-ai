@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -16,7 +17,7 @@ from covenant_ai.domain.models import (
     InferenceSource,
     RevenueModel,
 )
-from covenant_ai.llm.client import LLMClient, require_local_client
+from covenant_ai.llm.client import LLMClient, require_local_client, require_synthetic_eval_client
 from covenant_ai.llm.prompts import INTAKE_SYSTEM_PROMPT, build_intake_user_prompt
 from covenant_ai.llm.schemas import IntakeExtractionResponse
 
@@ -197,11 +198,14 @@ def _build_intake_user_prompt(
     raw_input: str,
     existing_answers: dict[str, Any] | None = None,
     locked_overrides: dict[str, Any] | None = None,
+    *,
+    intake_turns: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     return build_intake_user_prompt(
         raw_input,
         existing_answers=existing_answers,
         locked_overrides=locked_overrides,
+        intake_turns=[dict(t) for t in intake_turns] if intake_turns else None,
     )
 
 
@@ -222,11 +226,21 @@ def extract_intake_from_text(
     *,
     existing_answers: dict[str, Any] | None = None,
     locked_overrides: dict[str, Any] | None = None,
+    intake_turns: Sequence[Mapping[str, Any]] | None = None,
+    allow_synthetic_benchmark: bool = False,
     trace_id: str | None = None,
 ) -> IntakePreparationResult:
     """Run LLM extraction on unstructured input, verify quotes, and check USD/required readiness."""
-    prompt = _build_intake_user_prompt(raw_input, existing_answers, locked_overrides)
-    require_local_client(client)
+    prompt = _build_intake_user_prompt(
+        raw_input,
+        existing_answers,
+        locked_overrides,
+        intake_turns=intake_turns,
+    )
+    if allow_synthetic_benchmark:
+        require_synthetic_eval_client(client)
+    else:
+        require_local_client(client)
     resp = client.generate_structured(
         prompt=prompt,
         system_prompt=INTAKE_SYSTEM_PROMPT,
@@ -239,6 +253,7 @@ def extract_intake_from_text(
         raw_input,
         existing_answers=existing_answers,
         locked_overrides=locked_overrides,
+        intake_turns=intake_turns,
     )
 
 
@@ -248,11 +263,18 @@ def finalize_intake_extraction(
     *,
     existing_answers: dict[str, Any] | None = None,
     locked_overrides: dict[str, Any] | None = None,
+    intake_turns: Sequence[Mapping[str, Any]] | None = None,
 ) -> IntakePreparationResult:
     """Apply deterministic quote verification, USD-only guard, and required checks to parsed intake."""
     merged: dict[str, Any] = dict(existing_answers or {})
     inconsistencies: list[str] = list(merged.get("inconsistencies") or [])
-    turns = raw_input.split("\nUser clarification:")
+    if intake_turns:
+        ordered_turns = sorted(intake_turns, key=lambda t: int(t.get("turn_index", 0)))
+        turns = [str(t.get("text") or "") for t in ordered_turns if str(t.get("text") or "").strip()] or [raw_input]
+        source_text = "\n".join(turns)
+    else:
+        turns = [raw_input]
+        source_text = raw_input
     # A currency flag can come from the model even when the source uses an
     # unfamiliar name. Keep the originating turn across checkpoint resumes.
     currency_evidence = merged.get("_currency_evidence") or {}
@@ -274,7 +296,7 @@ def finalize_intake_extraction(
     monetary_fields = {key for key in SCHEMA_TO_MERGED_KEY.values() if not key.endswith("_pct")}
     overrides = {
         k: v for k, v in (locked_overrides or {}).items()
-        if v is not None and (not isinstance(v, str) or v.strip())
+        if not isinstance(v, str) or v.strip()
     }
     llm_inferred_targets: set[str] = set()
     evidence_questions: list[str] = []
@@ -282,7 +304,7 @@ def finalize_intake_extraction(
     provenance = {
         key: FieldInference.model_validate(record)
         for key, record in (merged.get("inference_provenance") or {}).items()
-        if key in merged
+        if key in merged and str(FieldInference.model_validate(record).value) == str(merged[key])
     }
 
     def set_amount(key: str, value: str) -> None:
@@ -319,14 +341,17 @@ def finalize_intake_extraction(
                     f"User explicit override for {key!r}={overrides[key]!r} superseded LLM value {val!r}."
                 )
             return
-        merged[key] = _sanitize_untrusted_llm_text(val) if isinstance(val, str) else val
+        value = _sanitize_untrusted_llm_text(val) if isinstance(val, str) else val
+        if merged.get(key) != value:
+            provenance.pop(key, None)
+        merged[key] = value
         if track_provenance:
             llm_inferred_targets.add(key)
 
     name = resp.company_name or merged.get("company_name")
     if name and "company_name" not in overrides:
         literal = re.escape(_normalize_for_match(str(name)))
-        if not re.search(r"(?<!\w)" + literal + r"(?!\w)", _normalize_for_match(raw_input)):
+        if not re.search(r"(?<!\w)" + literal + r"(?!\w)", _normalize_for_match(source_text)):
             merged.pop("company_name", None)
             evidence_questions.append("Confirm the target company's name as it should appear in the report.")
         else:
@@ -418,7 +443,7 @@ def finalize_intake_extraction(
             continue
         merged_val = merged.get(canonical_key)
         val_matches = str(merged_val) == entry.value
-        q_ok = verify_quote_in_source(entry.evidence_quote, raw_input) and val_matches
+        q_ok = val_matches and any(verify_quote_in_source(entry.evidence_quote, t) for t in turns)
         provenance[canonical_key] = FieldInference(
             field_name=canonical_key,
             value=str(merged.get(canonical_key, entry.value)),
@@ -437,11 +462,14 @@ def finalize_intake_extraction(
                                          evidence_quote=quote, quote_verified=True, source=InferenceSource.LLM_INFERRED)
     # Record explicit user overrides and enforce provenance completeness on inferred fields
     for k, v in overrides.items():
+        if v is None:
+            provenance.pop(k, None)
+            continue
         provenance[k] = FieldInference(
             field_name=k,
             value=str(v),
             confidence=1.0,
-            evidence_quote="explicit user clarification override",
+            evidence_quote=str(v),
             quote_verified=True,
             source=InferenceSource.USER_EXPLICIT,
         )
@@ -585,7 +613,7 @@ def finalize_intake_extraction(
     sanity_error: str | None = None
     if not missing_qs and not period_missing and not non_usd:
         try:
-            create_company_profile_from_intake(merged)
+            create_company_profile_from_intake(merged, trusted_server_metadata=True)
         except ValueError as exc:
             sanity_error = str(exc)
             inconsistencies.append(f"Intake validation raised sanity error: {sanity_error}")

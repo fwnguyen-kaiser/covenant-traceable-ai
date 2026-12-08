@@ -29,7 +29,8 @@ _PLACEHOLDER_API_KEYS = frozenset({"", "your_gemini_api_key_here", "test-only-un
 class _SyntheticEvalGeminiWrapper:
     """Explicit eval-only adapter permitting GeminiClient ONLY inside synthetic probes."""
 
-    local_only = True
+    local_only = False
+    synthetic_benchmark_only = True
 
     def __init__(self, gemini_client: GeminiClient) -> None:
         self._gemini = gemini_client
@@ -45,6 +46,9 @@ class _SyntheticEvalGeminiWrapper:
         task_name: str,
         trace_id: str | None = None,
     ) -> T:
+        from covenant_ai.llm.client import require_synthetic_eval_client
+
+        require_synthetic_eval_client(self)
         try:
             return self._gemini.generate_structured(
                 prompt=prompt,
@@ -128,6 +132,7 @@ def run_live_synthetic_probe(
         llm_client=wrapper,
         case_ids=case_ids,
         inter_case_sleep_s=inter_case_sleep_s,
+        allow_synthetic_remote=True,
     )
 
 
@@ -157,4 +162,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from covenant_ai.eval.live_probe import main as run
+
+    raise SystemExit(run())

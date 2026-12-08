@@ -18,7 +18,9 @@ from typing import Any
 from uuid import uuid4
 
 from covenant_ai.app.errors import (
+    ConflictAppError,
     DuplicateThreadError,
+    ForbiddenActionError,
     LocalPolicyError,
     RunNotFoundError,
     ValidationAppError,
@@ -241,11 +243,15 @@ def run_cli(
     repo = PostgresCaseRepository(db_url=db_url)
     if args.review_report:
         reviews = ReviewService(repo)
-        packet = (
-            reviews.approve_legacy_windows_sid(args.review_report, args.approve_digest)
-            if args.approve_digest
-            else reviews.get_frozen_packet(args.review_report)
-        )
+        try:
+            packet = (
+                reviews.approve_legacy_windows_sid(args.review_report, args.approve_digest)
+                if args.approve_digest
+                else reviews.get_legacy_cli_packet(args.review_report)
+            )
+        except (ForbiddenActionError, ConflictAppError, RunNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         _export_packet(packet, args.export_md, args.export_json)
         return 0
 

@@ -6,8 +6,8 @@ from typing import Any
 from covenant_ai.domain.models import AuditVerdict, ExplainMode
 from covenant_ai.graph.nodes.report_format import _assemble_full_report
 from covenant_ai.graph.state import ValuationState
-from covenant_ai.llm.audit_agent import audit_narrative
-from covenant_ai.llm.client import LLMClient
+from covenant_ai.llm.audit_agent import audit_narrative, run_deterministic_audit
+from covenant_ai.llm.client import LLMClient, require_local_client, require_synthetic_eval_client
 from covenant_ai.llm.fact_pack import (
     LockedFactPack,
     build_deterministic_takeaways,
@@ -62,7 +62,7 @@ def _build_safe_fallback_narrative(
     findings_dicts: list[dict[str, Any]],
     llm_client: LLMClient | None,
 ) -> str:
-    """Replace only failed sections when valid LLM sections exist; otherwise revert whole Section 0."""
+    """Replace only failed sections when valid LLM sections exist; re-audit retained sections before return."""
     if uses_legacy_explain_mock(llm_client):
         return build_deterministic_takeaways(fact_pack)
     existing = parse_section_templates(raw_template)
@@ -74,19 +74,52 @@ def _build_safe_fallback_narrative(
     if not existing or not failed_ids or len(failed_ids) >= len(SECTION_SPEC_BY_ID):
         return build_deterministic_takeaways(fact_pack)
     patched: dict[str, str] = {}
+    retained_raw: dict[str, str] = {}
     for sec_id in SECTION_SPEC_BY_ID:
         if sec_id in failed_ids or sec_id not in existing:
             patched[sec_id] = build_section_deterministic_fallback(sec_id, fact_pack)
         else:
-            rendered, _ = render_fact_placeholders(existing[sec_id], fact_pack)
+            retained_raw[sec_id] = existing[sec_id]
+            rendered, unknown = render_fact_placeholders(existing[sec_id], fact_pack)
+            if unknown:
+                return build_deterministic_takeaways(fact_pack)
             patched[sec_id] = _strip_internal_citation_codes(rendered)
-    return format_section_bullets(patched)
+    # Re-verify every retained LLM section individually + combined rendered output after partial fallback!
+    for sec_id, sec_raw in retained_raw.items():
+        sec_findings = run_deterministic_audit(
+            f"- **{SECTION_SPEC_BY_ID[sec_id].title}:** {sec_raw}",
+            patched[sec_id],
+            fact_pack,
+            [],
+        )
+        # Disallow any stray raw number, number-word, forbidden claim, or unknown concept in retained LLM sections
+        if any(
+            f.severity == "fail"
+            and f.rule in {
+                "stray_raw_number",
+                "stray_number_word",
+                "malformed_placeholder",
+                "unknown_fact_placeholder",
+                "forbidden_claim",
+                "forbidden_certainty",
+                "unverified_financial_concept",
+                "directional_contradiction",
+                "period_parity",
+            }
+            for f in sec_findings
+        ):
+            return build_deterministic_takeaways(fact_pack)
+    assembled = format_section_bullets(patched)
+    if "{{fact:" in assembled:
+        return build_deterministic_takeaways(fact_pack)
+    return assembled
 
 
 def make_explain_node(
     llm_client: LLMClient | None = None,
     *,
     default_explain_mode: str = ExplainMode.LLM_HYBRID.value,
+    allow_synthetic_benchmark: bool = False,
 ):
     """Factory creating Pitchbook explain node with locked tables + Hybrid/Deterministic commentary."""
 
@@ -132,6 +165,7 @@ def make_explain_node(
                     prior_findings=prior_findings if prior_findings else None,
                     failed_section_ids=failed_section_ids or None,
                     existing_sections=existing_sections or None,
+                    allow_synthetic_benchmark=allow_synthetic_benchmark,
                 )
             except Exception as exc:
                 inconsistencies.append(
@@ -175,7 +209,7 @@ def make_explain_node(
 explain_node = make_explain_node(None, default_explain_mode=ExplainMode.DETERMINISTIC.value)
 
 
-def make_self_audit_node(llm_client: LLMClient | None = None):
+def make_self_audit_node(llm_client: LLMClient | None = None, *, allow_synthetic_benchmark: bool = False):
     """Factory creating the 2-tier Self-Audit verification gate after explain."""
 
     def self_audit_node(state: ValuationState) -> dict[str, Any]:
@@ -200,6 +234,7 @@ def make_self_audit_node(llm_client: LLMClient | None = None):
                     fact_pack=fact_pack,
                     unknown_keys=unknown_keys,
                     state=state,
+                    allow_synthetic_benchmark=allow_synthetic_benchmark,
                 )
             except Exception as exc:
                 err_msg = (

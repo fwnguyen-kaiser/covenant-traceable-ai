@@ -213,7 +213,7 @@ function clarify(question, payload) {
   return () => Object.fromEntries(pairs.map(([name, input]) => [name, input.value.trim()]));
 }
 
-export function renderChatStudio({ data, canEdit, send }) {
+export function renderChatStudio({ data, canEdit, send, recover }) {
   renderPhaseStepper(document.getElementById("studio-phase-stepper"), data.phase, data.status);
   renderTraceAccordion(document.getElementById("studio-trace-box"), data.trace_steps);
   const log = document.getElementById("chat-log");
@@ -227,7 +227,14 @@ export function renderChatStudio({ data, canEdit, send }) {
   status.textContent = "";
   if (!p || !canEdit) {
     status.textContent = p ? "Waiting for the assigned analyst." :
+      data.needs_recovery ? "Interrupted run step pending recovery." :
       data.has_packet ? "Run complete. Open Report to inspect the frozen results." : "Run status: " + data.status;
+    if (!p && canEdit && data.needs_recovery && typeof recover === "function") {
+      const recBtn = element("button", "Recover pending step", "btn-secondary");
+      recBtn.type = "button";
+      recBtn.onclick = () => recover(recBtn);
+      box.append(recBtn);
+    }
     document.getElementById("conversation").open = true;
     return;
   }

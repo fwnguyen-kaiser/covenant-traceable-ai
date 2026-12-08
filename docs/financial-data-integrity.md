@@ -135,7 +135,7 @@
 
 ## `FIN-08` — Peer Discovery Floor & SEC Compliance
 
-1. **Institutional Peer Quality Floor:** US-domiciled Form `10-K` common equities listed on `NYSE`, `Nasdaq`, `NYSE American`, or `CBOE`, with `EV >= $100M`, positive revenue, complete GAAP bridge, and exact-date Yahoo Finance close price. Exclude `20-F`/`40-F` foreign private issuers, warrants, rights, units, and blank-check shells.
+1. **Institutional Peer Quality Floor:** US-domiciled Form `10-K` common equities listed on `NYSE`, `Nasdaq`, `NYSE American`, or `CBOE`, with `EV >= $100M`, positive revenue, complete GAAP bridge, and an evidenced closing price aligned under FIN-02, including its non-trading-day rule. Exclude `20-F`/`40-F` foreign private issuers, warrants, rights, units, and blank-check shells.
 2. **SEC EDGAR Fair Access Compliance:**
    - Always pass compliant `User-Agent` header (`DEFAULT_USER_AGENT` / env).
    - Respect throttling: `>= 0.15s` delay on `data.sec.gov` CDN endpoints, `>= 0.35s` + exponential backoff on `browse-edgar`, and local `.edgar_cache/` persistence.

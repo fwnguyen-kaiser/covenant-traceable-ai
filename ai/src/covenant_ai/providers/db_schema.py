@@ -202,6 +202,46 @@ SCHEMA_MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS chain_seq INT;",
     "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS prev_event_hash TEXT;",
     "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS event_hash TEXT;",
+    "ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS client_version INT;",
+    "ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS client_content_hash TEXT;",
+    "ALTER TABLE report_approvals ADD COLUMN IF NOT EXISTS client_content_hmac TEXT;",
+    "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS client_version INT;",
+    "ALTER TABLE report_review_events ADD COLUMN IF NOT EXISTS client_content_hash TEXT;",
+    """
+    CREATE TABLE IF NOT EXISTS client_report_versions (
+        id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        run_id UUID NOT NULL REFERENCES analysis_runs(id) ON DELETE CASCADE,
+        client_version INT NOT NULL,
+        packet_digest TEXT NOT NULL,
+        renderer_version VARCHAR(50) NOT NULL,
+        model_payload JSONB NOT NULL,
+        content_md TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        content_hmac TEXT,
+        status VARCHAR(30) NOT NULL DEFAULT 'draft'
+            CHECK (status IN ('draft', 'submitted', 'reviewed', 'changes_requested', 'released', 'superseded')),
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        submitted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        submitted_at TIMESTAMPTZ,
+        reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        reviewed_at TIMESTAMPTZ,
+        released_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        released_at TIMESTAMPTZ,
+        UNIQUE (run_id, client_version)
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_client_reports_run ON client_report_versions(run_id, client_version DESC);",
+    """
+    CREATE TABLE IF NOT EXISTS auth_login_attempts (
+        scope_key VARCHAR(128) PRIMARY KEY,
+        scope_type VARCHAR(20) NOT NULL CHECK (scope_type IN ('account', 'ip')),
+        failed_count INT NOT NULL DEFAULT 0,
+        first_failed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_failed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        locked_until TIMESTAMPTZ
+    );
+    """,
 )
 
 

@@ -5,15 +5,18 @@ import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from covenant_ai.app.telemetry import emit_security_event
 from covenant_ai.domain.evidence import FailureReasonCode, FailureStage, ProviderFailure
 from covenant_ai.providers.db_schema import _read_env_var
 from covenant_ai.providers.edgar_errors import (
+    EgressPolicyError,
     MalformedSourceError,
     MissingEvidenceError,
     NetworkTransientError,
@@ -33,9 +36,93 @@ from covenant_ai.providers.edgar_tags import MAJOR_US_EXCHANGES
 DEFAULT_USER_AGENT = "CovenantResearch contact@example.com"
 SEC_CDN_RATE_LIMIT_SLEEP = 0.15
 BROWSE_EDGAR_RATE_LIMIT_SLEEP = 0.45
+MAX_PROVIDER_TIMEOUT_S = 30.0
+DEFAULT_MAX_PROVIDER_BYTES = 25 * 1024 * 1024
+MAX_PROVIDER_REDIRECTS = 3
+ALLOWED_PROVIDER_HOSTS: frozenset[str] = frozenset({
+    "data.sec.gov",
+    "www.sec.gov",
+    "efts.sec.gov",
+    "query1.finance.yahoo.com",
+    "query2.finance.yahoo.com",
+})
 
 TransportFn = Callable[[str, dict[str, str], float], bytes]
 SleeperFn = Callable[[float], None]
+
+
+def resolve_max_provider_bytes() -> int:
+    """Resolve bounded external provider response limit (bytes)."""
+    raw = (_read_env_var("COVENANT_MAX_PROVIDER_BYTES") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return min(val, 100 * 1024 * 1024)
+        except ValueError:
+            pass
+    return DEFAULT_MAX_PROVIDER_BYTES
+
+
+def validate_provider_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] = ALLOWED_PROVIDER_HOSTS,
+) -> str:
+    """Require HTTPS URL targeted strictly at allowlisted SEC/Yahoo public endpoints."""
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != "https" or not host or parsed.username is not None or parsed.password is not None or host not in allowed_hosts:
+        emit_security_event(
+            "egress_policy_denied",
+            outcome="denied",
+            host=host or "missing",
+            scheme=scheme or "missing",
+            reason_code="disallowed_provider_destination",
+        )
+        raise EgressPolicyError(
+            ProviderFailure(
+                ticker="",
+                stage=FailureStage.CATALOG,
+                reason_code=FailureReasonCode.MALFORMED_SOURCE,
+                message=f"Disallowed provider destination blocked (scheme={scheme or 'none'}, host={host or 'none'}).",
+                source=url,
+                retryable=False,
+            )
+        )
+    return url
+
+
+class _BoundedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce maximum redirect count and re-validate allowlisted HTTPS hosts on every hop."""
+
+    def __init__(self, allowed_hosts: frozenset[str], max_redirects: int = MAX_PROVIDER_REDIRECTS) -> None:
+        self._allowed_hosts = allowed_hosts
+        self._max_redirects = max_redirects
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        self._hops += 1
+        if self._hops > self._max_redirects:
+            emit_security_event(
+                "egress_policy_denied",
+                outcome="denied",
+                reason_code="excessive_redirects",
+            )
+            raise EgressPolicyError(
+                ProviderFailure(
+                    ticker="",
+                    stage=FailureStage.CATALOG,
+                    reason_code=FailureReasonCode.MALFORMED_SOURCE,
+                    message=f"Blocked provider response exceeding {self._max_redirects} redirects.",
+                    source=str(newurl),
+                    retryable=False,
+                )
+            )
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl))
+        validate_provider_url(resolved, allowed_hosts=self._allowed_hosts)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def resolve_sec_user_agent(explicit: str | None = None) -> str:
@@ -94,11 +181,69 @@ def cache_key_for_url(url: str) -> str:
     return sanitized if sanitized.endswith(".json") else f"{sanitized}.json"
 
 
-def default_urllib_transport(url: str, headers: dict[str, str], timeout: float) -> bytes:
-    """Standard urllib HTTP GET transport."""
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+def default_urllib_transport(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    max_bytes: int | None = None,
+    allowed_hosts: frozenset[str] = ALLOWED_PROVIDER_HOSTS,
+) -> bytes:
+    """Bounded HTTPS GET transport enforcing host allowlist, redirects, timeout, and size cap."""
+    safe_url = validate_provider_url(url, allowed_hosts=allowed_hosts)
+    byte_cap = max_bytes if max_bytes is not None else resolve_max_provider_bytes()
+    bounded_timeout = min(max(float(timeout), 1.0), MAX_PROVIDER_TIMEOUT_S)
+    req = urllib.request.Request(safe_url, headers=headers)
+    opener = urllib.request.build_opener(_BoundedRedirectHandler(allowed_hosts=allowed_hosts))
+    with opener.open(req, timeout=bounded_timeout) as resp:
+        content_len = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+        if content_len is not None:
+            try:
+                if int(content_len) > byte_cap:
+                    emit_security_event(
+                        "egress_policy_denied",
+                        outcome="denied",
+                        host=urllib.parse.urlsplit(safe_url).hostname or "",
+                        reason_code="provider_payload_too_large",
+                    )
+                    raise MalformedSourceError(
+                        ProviderFailure(
+                            ticker="",
+                            stage=FailureStage.CATALOG,
+                            reason_code=FailureReasonCode.MALFORMED_SOURCE,
+                            message=f"Provider response Content-Length exceeds cap ({byte_cap} bytes).",
+                            source=safe_url,
+                            retryable=False,
+                        )
+                    )
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > byte_cap:
+                emit_security_event(
+                    "egress_policy_denied",
+                    outcome="denied",
+                    host=urllib.parse.urlsplit(safe_url).hostname or "",
+                    reason_code="provider_payload_too_large",
+                )
+                raise MalformedSourceError(
+                    ProviderFailure(
+                        ticker="",
+                        stage=FailureStage.CATALOG,
+                        reason_code=FailureReasonCode.MALFORMED_SOURCE,
+                        message=f"Provider response exceeded byte cap ({byte_cap} bytes).",
+                        source=safe_url,
+                        retryable=False,
+                    )
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
 
 
 class EdgarClient:
@@ -170,6 +315,7 @@ class EdgarClient:
                     retryable=False,
                 )
             )
+        validate_provider_url(url)
         return self._raw_transport(url, headers, timeout)
 
     def _resolve_cached_path(self, cache_name: str) -> Path | None:
@@ -249,6 +395,8 @@ class EdgarClient:
                 if min_sleep > 0:
                     self._sleeper(min_sleep)
                 return raw
+            except (EgressPolicyError, MalformedSourceError):
+                raise
             except urllib.error.HTTPError as exc:
                 last_exc = exc
                 retryable = exc.code in {408, 429, 500, 502, 503, 504}

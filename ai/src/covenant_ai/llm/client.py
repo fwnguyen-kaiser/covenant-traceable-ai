@@ -8,11 +8,12 @@ Architecture Decision (ADR):
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -241,6 +242,64 @@ def build_default_llm_client(
     return None
 
 
+@contextmanager
+def suppress_external_tracing() -> Iterator[None]:
+    """Isolate this execution from ambient LangSmith and runnable callbacks."""
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_core.tracers import context
+    from langsmith import tracing_context
+
+    variables = (var_child_runnable_config, context.tracing_v2_callback_var,
+                 getattr(context, "tracing_callback_var", None))
+    tokens = [(v, v.set(None)) for v in variables if v is not None]
+    try:
+        with tracing_context(enabled=False, parent=False):
+            yield
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)
+
+
+def strip_config_callbacks(config: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip external callbacks from LangGraph config while preserving configurable fields."""
+    base = dict(config or {})
+    base["callbacks"] = []
+    return base
+
+
 def require_local_client(client: LLMClient | None) -> None:
-    if client is not None and getattr(client, "local_only", False) is not True:
-        raise ValueError("This workflow permits only local processing of deal data.")
+    """Admit only known transports. An adapter cannot attest to its own locality."""
+    if client is None:
+        return
+    from covenant_ai.llm.fake import FakeLLMClient
+    from covenant_ai.llm.local_demo import LocalShowcaseLLMClient
+
+    if type(client) in (FakeLLMClient, LocalShowcaseLLMClient):
+        if client.local_only and not client.interceptors and "generate_structured" not in vars(client):
+            return
+    else:
+        from covenant_ai.eval.probe_runner import _HybridEvalLLMClient, _TelemetryLLMProxy
+
+        if type(client) is _TelemetryLLMProxy and type(client._inner) in (
+            _HybridEvalLLMClient, FakeLLMClient, LocalShowcaseLLMClient,
+        ):
+            return require_local_client(client._inner)
+        if (type(client) is _HybridEvalLLMClient
+                and type(client._intake) is FakeLLMClient
+                and type(client._showcase) is LocalShowcaseLLMClient):
+            require_local_client(client._intake)
+            return require_local_client(client._showcase)
+    raise ValueError("This workflow permits only local processing of deal data.")
+
+
+def require_synthetic_eval_client(client: LLMClient | None) -> None:
+    """Check the remote transport separately from fixture admission in run_eval_case."""
+    from covenant_ai.eval.live_probe import _SyntheticEvalGeminiWrapper
+    from covenant_ai.eval.probe_runner import _TelemetryLLMProxy, _remote_client
+    from covenant_ai.llm.gemini import GeminiClient
+
+    inner = client._inner if type(client) is _TelemetryLLMProxy else client
+    if (type(inner) is _SyntheticEvalGeminiWrapper and type(inner._gemini) is GeminiClient
+            and _remote_client.get() is inner):
+        return
+    require_local_client(client)

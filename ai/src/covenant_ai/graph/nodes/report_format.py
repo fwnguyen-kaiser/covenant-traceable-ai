@@ -160,7 +160,7 @@ def _build_report_body_lines(state: ValuationState) -> tuple[str, list[str]]:
                 if item.source_note:
                     ev_bits.append(item.source_note)
                 if item.evidence_quote:
-                    q_tag = "Verified Quote" if item.quote_verified is not False else "Unverified Quote"
+                    q_tag = "Matched Quote" if item.quote_verified is True else "Unverified Quote"
                     ev_bits.append(f'{q_tag}: "{item.evidence_quote}"')
                 ev_suffix = f" ({'; '.join(ev_bits)})" if ev_bits else ""
                 sign = "+" if item.amount >= Decimal(0) else ""

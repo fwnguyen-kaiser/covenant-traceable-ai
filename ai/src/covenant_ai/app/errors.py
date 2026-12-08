@@ -50,3 +50,15 @@ class ValidationAppError(AppError):
 
 class LocalPolicyError(ForbiddenActionError):
     """Operation violates local-only DB or local-only LLM policy."""
+
+
+class RateLimitAppError(AppError):
+    """Rate limit or brute-force throttle exceeded (maps to HTTP 429)."""
+
+    def __init__(self, message: str, *, retry_after_s: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after_s = max(1, int(retry_after_s))
+
+
+class PayloadTooLargeAppError(ValidationAppError):
+    """Request or export payload exceeds bounded size budget (maps to HTTP 413)."""

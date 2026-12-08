@@ -18,7 +18,6 @@ from uuid import UUID, uuid5
 import psycopg
 
 from covenant_ai.domain.bridge import build_peer_financials
-from covenant_ai.domain.evidence import DEFAULT_METHOD_VERSION
 from covenant_ai.domain.models import CompanyProfile, FinancialDatapoint
 from covenant_ai.domain.screening import PeerScreeningScore
 from covenant_ai.providers.reviewer import authorized_windows_reviewer
@@ -113,11 +112,14 @@ def verify_stored_packet_hmac(
     stored_hmac: str | None,
     *,
     key: bytes | None = None,
+    require_verified: bool = False,
 ) -> str:
     """Verify packet HMAC against external key; raise ValueError on tamper or missing expected MAC."""
     signing_key = key if key is not None else resolve_packet_signing_key()
     if stored_hmac:
         if signing_key is None:
+            if require_verified:
+                raise ValueError("Packet integrity verification failed: signing key is unavailable.")
             return "unverified_missing_key"
         expected = compute_packet_hmac(run_id, digest, signing_key)
         if not hmac.compare_digest(stored_hmac, expected):
@@ -126,6 +128,108 @@ def verify_stored_packet_hmac(
     if signing_key is not None:
         raise ValueError("Packet integrity verification failed: expected HMAC signature is missing.")
     return "digest_only_unkeyed"
+
+
+def verify_packet_record(
+    conn, run_id, packet: dict, stored_hmac: str | None, *, require_verified: bool = True,
+) -> str:
+    """Keep historical signing policy independent of the active key."""
+    digest = packet_sha256_digest(packet)
+    approved = conn.execute(
+        "SELECT packet_hmac, digest FROM report_approvals WHERE run_id=%s", (str(run_id),)
+    ).fetchone()
+    if approved and (approved[1] != digest or approved[0] != stored_hmac):
+        raise ValueError("Packet integrity verification failed: original approval differs from packet.")
+    if stored_hmac:
+        return verify_stored_packet_hmac(
+            run_id, digest, stored_hmac, require_verified=require_verified
+        )
+    mode = packet.get("signing_mode")
+    if mode == "signed":
+        raise ValueError("Packet integrity verification failed: expected HMAC signature is missing.")
+    if mode == "unsigned":
+        return "digest_only_unkeyed"
+    first = conn.execute(
+        """SELECT event_hash, digest FROM report_review_events
+           WHERE run_id=%s AND event_hash IS NOT NULL
+           ORDER BY chain_seq NULLS LAST, created_at, id LIMIT 1""",
+        (str(run_id),),
+    ).fetchone()
+    if first and first[1] == digest and first[0].startswith("sha256:"):
+        return "digest_only_unkeyed"
+    if first or require_verified:
+        raise ValueError("Packet integrity is ambiguous. Check the original signing records.")
+    return "unverified_legacy"
+
+
+def compute_client_report_hmac(
+    run_id: UUID | str,
+    packet_digest: str,
+    client_version: int,
+    content_hash: str,
+    key: bytes,
+) -> str:
+    """Compute an authenticated HMAC over the frozen client report version and byte hash."""
+    msg = (
+        f"covenant-client-report-v1:{run_id}:{packet_digest}:"
+        f"v{int(client_version)}:{content_hash}"
+    ).encode("utf-8")
+    return "hmac-sha256:" + hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_client_report_hmac(
+    run_id: UUID | str,
+    packet_digest: str,
+    client_version: int,
+    content_hash: str,
+    stored_hmac: str | None,
+    *,
+    key: bytes | None = None,
+    require_verified: bool = False,
+) -> str:
+    """Verify client report HMAC signature; raise ValueError on tamper or missing key/MAC."""
+    signing_key = key if key is not None else resolve_packet_signing_key()
+    if stored_hmac:
+        if signing_key is None:
+            if require_verified:
+                raise ValueError("Client report integrity verification failed: signing key is unavailable.")
+            return "unverified_missing_key"
+        expected = compute_client_report_hmac(
+            run_id, packet_digest, client_version, content_hash, signing_key
+        )
+        if not hmac.compare_digest(stored_hmac, expected):
+            raise ValueError("Client report integrity verification failed: HMAC signature mismatch.")
+        return "verified_hmac_sha256"
+    if signing_key is not None:
+        raise ValueError("Client report integrity verification failed: expected HMAC signature is missing.")
+    return "digest_only_unkeyed"
+
+
+def _intake_evidence(run_id: UUID, state: dict) -> list[dict]:
+    """Bind private checkpoint records without copying interview text into exports."""
+    from covenant_ai.llm.intake_agent import verify_quote_in_source
+
+    evidence = []
+    provenance = state.get("intake_provenance") or {}
+    for record in [*(state.get("intake_records") or []), *(state.get("intake_turns") or [])]:
+        submitted = record.get("fields") or {}
+        matched = {
+            name: item["value"] for name, item in provenance.items()
+            if item.get("quote_verified") and item.get("source") == "llm_inferred"
+            and verify_quote_in_source(item.get("evidence_quote"), record.get("text"))
+        }
+        evidence.append({
+            "run_id": str(run_id),
+            "turn_index": record.get("turn_index"),
+            "actor": record.get("actor", "unrecorded"),
+            "profile_id": record.get("profile_id"),
+            "record_digest": packet_sha256_digest(record),
+            "submitted_fields": {key: packet_sha256_digest({"value": value})
+                                 for key, value in submitted.items()},
+            "text_matches": {key: packet_sha256_digest({"value": value})
+                             for key, value in matched.items()},
+        })
+    return evidence
 
 
 def make_review_packet(run_id: UUID, state: dict) -> dict:
@@ -148,7 +252,8 @@ def make_review_packet(run_id: UUID, state: dict) -> dict:
         },
         **{key: state.get(key) for key in keys},
         **{key: state[key] for key in ("screening_failures", "failed_peer_details") if state.get(key)},
-        "method_version": str(state.get("method_version") or DEFAULT_METHOD_VERSION),
+        "method_version": state.get("method_version"),
+        "intake_evidence": _intake_evidence(run_id, state),
         "release_status": "draft",
         "sources": [
             {**dp.model_dump(mode="json"), "snapshot_id": str(uuid5(run_id, str(dp.id)))}
@@ -476,7 +581,9 @@ class PostgresCaseRepository:
                 raise ValueError("No versioned report is available for this thread.")
             run_id, case_id, packet, stored_hmac = row
             fingerprint = packet_sha256_digest(packet)
-            sig_status = verify_stored_packet_hmac(run_id, fingerprint, stored_hmac)
+            sig_status = verify_packet_record(
+                conn, run_id, packet, stored_hmac, require_verified=(digest is not None)
+            )
             if digest is not None:
                 reviewer = authorized_windows_reviewer()
                 if fingerprint != digest or packet.get("audit_verdict") not in {"warn", "pass"}:
@@ -673,8 +780,10 @@ class PostgresCaseRepository:
 
                 if status == "completed" and state.get("explanation"):
                     packet = make_review_packet(run_id, state) if state.get("integrity_version") == 2 else None
-                    packet_json = _to_jsonb(packet) if packet is not None else None
                     signing_key = resolve_packet_signing_key() if packet is not None else None
+                    if packet is not None:
+                        packet["signing_mode"] = "signed" if signing_key else "unsigned"
+                    packet_json = _to_jsonb(packet) if packet is not None else None
                     packet_sig = (
                         compute_packet_hmac(
                             run_id,

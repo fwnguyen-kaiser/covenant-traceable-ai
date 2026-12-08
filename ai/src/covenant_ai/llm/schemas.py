@@ -53,12 +53,12 @@ class ExtractedAdjustmentItem(BaseModel):
 class IntakeExtractionResponse(BaseModel):
     """Structured extraction output returned by the Intake LLM agent."""
 
-    company_name: str | None = None
-    business_description: str | None = None
+    company_name: str | None = Field(default=None, max_length=200)
+    business_description: str | None = Field(default=None, max_length=2000)
     industry: Industry | None = None
-    sub_industry: str | None = None
+    sub_industry: str | None = Field(default=None, max_length=120)
     customer_type: CustomerType | None = None
-    geography: str | None = None
+    geography: str | None = Field(default=None, max_length=120)
     geography_region: GeographyRegion | None = None
     revenue_usd: str | None = None
     reported_ebitda_usd: str | None = None
@@ -66,20 +66,20 @@ class IntakeExtractionResponse(BaseModel):
     target_fiscal_year: int | None = None
     period_end_date: str | None = None
     revenue_model: RevenueModel | None = None
-    revenue_model_note: str | None = None
+    revenue_model_note: str | None = Field(default=None, max_length=500)
     customer_concentration_pct: str | None = None
     revenue_growth_pct: str | None = None
     capex_usd: str | None = None
     total_debt_usd: str | None = None
     cash_usd: str | None = None
-    credit_rating: str | None = None
-    products_services: list[str] = Field(default_factory=list)
-    end_markets: list[str] = Field(default_factory=list)
-    distribution_channels: list[str] = Field(default_factory=list)
-    adjustments: list[ExtractedAdjustmentItem] = Field(default_factory=list)
-    field_inferences: list[FieldInferenceEntry] = Field(default_factory=list)
-    non_usd_currency_detected: str | None = None
-    clarify_questions: list[str] = Field(default_factory=list)
+    credit_rating: str | None = Field(default=None, max_length=40)
+    products_services: list[str] = Field(default_factory=list, max_length=25)
+    end_markets: list[str] = Field(default_factory=list, max_length=25)
+    distribution_channels: list[str] = Field(default_factory=list, max_length=25)
+    adjustments: list[ExtractedAdjustmentItem] = Field(default_factory=list, max_length=25)
+    field_inferences: list[FieldInferenceEntry] = Field(default_factory=list, max_length=40)
+    non_usd_currency_detected: str | None = Field(default=None, max_length=32)
+    clarify_questions: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator(
         "revenue_usd",
@@ -119,7 +119,7 @@ class SectionTextDraft(BaseModel):
     @field_validator("claims")
     @classmethod
     def require_non_empty_claims(cls, values: list[str]) -> list[str]:
-        cleaned = [v.strip() for v in values if v and v.strip()]
+        cleaned = [v.strip()[:1000] for v in values if v and v.strip()]
         if not cleaned:
             raise ValueError("Section must contain at least one non-empty grounded claim.")
         return cleaned
@@ -137,7 +137,7 @@ class SemanticAuditResponse(BaseModel):
     """Structured cross-model audit decision on the drafted IB narrative."""
 
     verdict: AuditVerdict
-    issues: list[SemanticAuditIssue] = Field(default_factory=list)
+    issues: list[SemanticAuditIssue] = Field(default_factory=list, max_length=20)
 
 
 class AuditFinding(BaseModel):

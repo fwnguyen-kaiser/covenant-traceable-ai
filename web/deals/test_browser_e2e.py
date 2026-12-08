@@ -99,10 +99,23 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
     try:
         with playwright_mod.sync_playwright() as p:
             browser = p.chromium.launch(executable_path=str(browser_exe), headless=True)
+            external_requests: list[str] = []
+
+            def _watch_requests(page_obj):
+                def _on_req(req):
+                    if not (
+                        req.url.startswith(base_url)
+                        or req.url.startswith("data:")
+                        or req.url.startswith("blob:")
+                    ):
+                        external_requests.append(req.url)
+                page_obj.on("request", _on_req)
+
             try:
                 # 1. Analyst Alice creates a case, saves v1, starts chat, and closes browser midway
                 ctx_a1 = browser.new_context(accept_downloads=True)
                 page_a1 = ctx_a1.new_page()
+                _watch_requests(page_a1)
                 page_a1.goto(f"{base_url}/login/", wait_until="networkidle")
                 check_reflow(page_a1)
                 page_a1.fill("#id_email", f"alice.{tag}@e2e.local")
@@ -140,13 +153,27 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 page_a1.wait_for_selector("#btn-start-run")
 
                 profiles = f"{base_url}/api/cases/{case_id}/profiles"
-                adjustment = {"category": "non_recurring_charges", "amount": "200000", "description": "Cleanup"}
+                adjustment = {
+                    "category": "non_recurring_charges",
+                    "amount": "200000",
+                    "description": "Cleanup",
+                    "source_note": "",
+                    "evidence_quote": "PRIVATE_QUOTE_SECRET_DO_NOT_SHIP",
+                }
                 token = page_a1.locator("[name=csrfmiddlewaretoken]").first.input_value()
+                rejected_inc = page_a1.request.post(profiles, headers={"X-CSRFToken": token}, data={
+                    "base_version": 1, "partial": True,
+                    "intake_answers": {
+                        "adjustment_items": [adjustment], "preferred_equity": "50000.01",
+                        "inconsistencies": ["Client injected warning"],
+                    },
+                })
+                assert rejected_inc.status == 400
                 v2 = page_a1.request.post(profiles, headers={"X-CSRFToken": token}, data={
                     "base_version": 1, "partial": True,
                     "intake_answers": {
                         "adjustment_items": [adjustment], "preferred_equity": "50000.01",
-                        "inconsistencies": ["Check the cleanup invoice before delivery."],
+                        "customer_type": "direct_oem",
                     },
                 })
                 assert v2.status == 201, (v2.status, v2.text()[:200])
@@ -176,6 +203,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 # Re-open in fresh browser context (mid-flow resume) -> still sees confirm_industry!
                 ctx_a2 = browser.new_context(accept_downloads=True)
                 page_a2 = ctx_a2.new_page()
+                _watch_requests(page_a2)
                 page_a2.goto(f"{base_url}/login/", wait_until="networkidle")
                 page_a2.fill("#id_email", f"alice.{tag}@e2e.local")
                 page_a2.fill("#id_password", pw)
@@ -217,6 +245,13 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                     data={"digest": "stale"},
                 )
                 assert stale.status == 409
+                assert page_a2.request.get(f"{base_url}/api/runs/{run_id}/client-report").status in (403, 409)
+                assert page_a2.locator("#btn-download-client-report").count() == 0
+                assert page_a2.inner_text("#export-title") == "Internal exports only"
+                fields = page_a2.locator("[data-disclosure]")
+                assert fields.count() >= 1
+                for field in fields.all():
+                    field.fill("The stated customer channel is uncertain. Confirm peer fit before relying on the range.")
                 page_a2.click("#report-actions button")
                 page_a2.wait_for_function(
                     "() => document.querySelector('#report-meta').textContent.includes('SUBMITTED')"
@@ -225,6 +260,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 # 2. Analyst Bob isolated from Alice's case in real browser
                 ctx_b = browser.new_context()
                 page_b = ctx_b.new_page()
+                _watch_requests(page_b)
                 page_b.goto(f"{base_url}/login/", wait_until="networkidle")
                 page_b.fill("#id_email", f"bob.{tag}@e2e.local")
                 page_b.fill("#id_password", pw)
@@ -238,6 +274,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 # 3. Decisions belong to the frozen report opened from the assigned queue.
                 ctx_c = browser.new_context()
                 page_c = ctx_c.new_page()
+                _watch_requests(page_c)
                 page_c.goto(f"{base_url}/login/", wait_until="networkidle")
                 page_c.fill("#id_email", f"carol.{tag}@e2e.local")
                 page_c.fill("#id_password", pw)
@@ -247,6 +284,26 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 check_reflow(page_c)
                 page_c.get_by_role("link", name="Open report", exact=False).first.click()
                 page_c.wait_for_selector("#report-card")
+                def mismatched_preview(route):
+                    response = route.fetch()
+                    data = response.json()
+                    data["content_md"] += " altered in transit"
+                    route.fulfill(response=response, json=data)
+
+                page_c.route("**/client-preview", mismatched_preview)
+                page_c.reload(wait_until="networkidle")
+                retry = page_c.get_by_role("button", name="Reload preview")
+                retry.wait_for()
+                check_reflow(page_c)
+                assert page_c.get_by_role("button", name="Mark reviewed").is_disabled()
+                page_c.unroute("**/client-preview", mismatched_preview)
+                retry.click()
+                page_c.wait_for_function(
+                    "() => [...document.querySelectorAll('button')].some("
+                    "b => b.textContent === 'Mark reviewed' && !b.disabled)"
+                )
+                assert page_c.locator("#client-deliverable-box").is_visible()
+                assert page_c.locator("#btn-download-client-report").count() == 0
                 assert page_c.locator("#profile-version-form, #btn-start-run, #btn-archive-case").count() == 0
                 with page_c.expect_navigation(wait_until="networkidle"):
                     page_c.get_by_role("button", name="Mark reviewed").click()
@@ -256,6 +313,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 # 4. Admin Dave releases & downloads Excel, tracing values back to Sources
                 ctx_d = browser.new_context(accept_downloads=True)
                 page_d = ctx_d.new_page()
+                _watch_requests(page_d)
                 page_d.goto(f"{base_url}/login/", wait_until="networkidle")
                 page_d.fill("#id_email", f"dave.{tag}@e2e.local")
                 page_d.fill("#id_password", pw)
@@ -269,10 +327,12 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 page_d.goto(f"{base_url}/reviews/", wait_until="networkidle")
                 page_d.get_by_role("link", name="Open report", exact=False).first.click()
                 page_d.wait_for_selector("#report-card")
+                assert page_d.locator("#client-deliverable-box").is_visible()
+                assert page_d.locator("#btn-download-client-report").count() == 0
                 check_reflow(page_d)
                 # A WARN packet requires an explicit acknowledgement on this version.
                 ack_boxes = page_d.locator("input[type='checkbox'][id^='ack-warn-']")
-                assert "cleanup invoice" in page_d.inner_text("#report-notices")
+                assert "direct_oem" in page_d.inner_text("#report-notices")
                 assert page_d.get_by_role("button", name="Review release").is_disabled()
                 ack_boxes.press("Space")
                 page_d.get_by_role("button", name="Review release").click()
@@ -282,6 +342,28 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 page_d.keyboard.press("Enter")
                 with page_d.expect_navigation(wait_until="networkidle"):
                     page_d.get_by_role("button", name="Confirm release").click()
+
+                assert page_d.inner_text("#export-title") == "Internal exports only"
+                assert page_d.locator("#btn-download-client-report").is_visible()
+                check_reflow(page_d)
+
+                with page_d.expect_download() as client_dl_info:
+                    page_d.locator("#btn-download-client-report").click()
+                client_dl_path = tmp_path / "client_report.md"
+                client_dl_info.value.save_as(str(client_dl_path))
+                client_md = client_dl_path.read_text(encoding="utf-8")
+                assert "$4,800,000.00" in client_md
+                assert "$5,000,000.00" in client_md
+                assert "$50,000.01" in client_md
+                assert "Missing / Not Provided" in client_md
+                assert "$0.00" in client_md
+                assert "Enterprise Value Only" in client_md
+                assert "Arithmetic Range Midpoint" in client_md
+                assert "PRIVATE_QUOTE_SECRET_DO_NOT_SHIP" not in client_md
+                assert f"carol.{tag}@e2e.local" not in client_md
+                assert f"dave.{tag}@e2e.local" not in client_md
+                assert case_id not in client_md
+                assert run_id not in client_md
 
                 with page_d.expect_download() as dl_info:
                     page_d.locator("a:has-text('Download XLSX')").first.click()
@@ -328,6 +410,7 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 assert corrected["industry"] == "application_software"
                 assert Decimal(corrected["reported_ebitda"]) == Decimal("4800000")
                 assert page_a2.request.get(f"{base_url}/cases/{case_id}/?run_id={uuid4()}").status == 404
+                assert external_requests == [], f"Unexpected external browser requests: {external_requests}"
                 ctx_d.close()
                 ctx_a2.close()
             finally:

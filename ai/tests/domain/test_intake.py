@@ -215,7 +215,9 @@ def test_slice1_preserves_fiscal_year_provenance_and_logs_inconsistencies():
             )
         },
     }
-    profile, schedule = create_company_profile_from_intake(answers)
+    with pytest.raises(ValueError, match="Server-owned"):
+        create_company_profile_from_intake(answers)
+    profile, schedule = create_company_profile_from_intake(answers, trusted_server_metadata=True)
     assert profile.ebitda_period == "FY"
     assert profile.target_fiscal_year == 2025
     assert profile.geography_region == GeographyRegion.US

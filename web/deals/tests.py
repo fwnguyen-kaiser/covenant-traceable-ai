@@ -230,6 +230,47 @@ class SwePlanEndToEndTests(SimpleTestCase):
         )
         self.assertEqual(bad_float.status_code, 400)
 
+        # Server-owned provenance/verification fields rejected cleanly on HTTP intake & run override endpoints
+        bad_prov = self._post_json(
+            alice,
+            f"/api/cases/{cid}/profiles",
+            {
+                "intake_answers": {
+                    "company_name": "Draft Versioning Co",
+                    "industry": "industrial_machinery",
+                    "geography": "US",
+                    "ebitda_period": "FY",
+                    "revenue": "32000000",
+                    "ebitda": "4800000",
+                    "inference_provenance": {"industry": {"field_name": "industry", "value": "it_services"}},
+                    "adjustment_items": [
+                        {"category": "owner_compensation", "description": "Excess", "amount": "100000", "quote_verified": True}
+                    ],
+                }
+            },
+        )
+        self.assertEqual(bad_prov.status_code, 400)
+        self.assertIn("inference_provenance", bad_prov.json().get("field_errors", {}))
+        self.assertIn("adjustment_items[0].quote_verified", bad_prov.json().get("field_errors", {}))
+
+        bad_run_meta = self._post_json(
+            alice,
+            f"/api/cases/{cid}/runs",
+            {
+                "intake_answers": {
+                    "company_name": "Draft Versioning Co",
+                    "industry": "industrial_machinery",
+                    "geography": "US",
+                    "ebitda_period": "FY",
+                    "revenue": "32000000",
+                    "ebitda": "4800000",
+                    "workflow_status": "released",
+                }
+            },
+        )
+        self.assertEqual(bad_run_meta.status_code, 400)
+        self.assertIn("workflow_status", bad_run_meta.json().get("field_errors", {}))
+
         # Save v1 with total_debt=None, cash="0"
         v1 = self._post_json(
             alice,
@@ -456,17 +497,28 @@ class SwePlanEndToEndTests(SimpleTestCase):
         ).json()
         self.assertEqual(rc_pkt["review_status"], "changes_requested")
         self._post_json(alice, f"/api/runs/{run_id}/submit", {})
-        rev_pkt = self._post_json(carol, f"/api/runs/{run_id}/review", {"digest": digest, "comment": "Verified"}).json()
+        preview = carol.get(f"/api/runs/{run_id}/client-preview").json()
+        binding = {"client_version": preview["client_version"], "client_content_hash": preview["content_hash"]}
+        gate = f"/api/runs/{run_id}/review"
+        for invalid in ({"approved": "false"}, {"client_version": True}, {"comment": ["yes"]}):
+            self.assertEqual(self._post_json(carol, gate, {"digest": digest, **binding, **invalid}).status_code, 400)
+        self.assertEqual(self._post_json(carol, gate, {"digest": digest}).status_code, 400)
+        self.assertEqual(self._post_json(carol, gate, {
+            "digest": digest, **binding, "client_version": preview["client_version"] + 1,
+        }).status_code, 409)
+        rev_pkt = self._post_json(carol, gate, {"digest": digest, "comment": "Verified", **binding}).json()
         self.assertEqual(rev_pkt["review_status"], "reviewed")
 
         # Release Admin releases (idempotent double call + check report_approvals web_user)
+        self.assertEqual(self._post_json(adm, f"/api/runs/{run_id}/release",
+                         {"digest": digest, "acknowledge_warnings": True}).status_code, 400)
         rel_pkt = self._post_json(
-            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True}
+            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True, **binding}
         )
         self.assertEqual(rel_pkt.status_code, 200)
         self.assertEqual(rel_pkt.json()["review_status"], "released")
         rel_dup = self._post_json(
-            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True}
+            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True, **binding}
         )
         self.assertEqual(rel_dup.status_code, 200)
 
@@ -709,7 +761,12 @@ class SwePlanEndToEndTests(SimpleTestCase):
             digest = pkt["digest"]
 
             # Even if Carol were later reassigned release_admin after reviewing, maker-checker rejects release (409/403)
-            self._post_json(carol, f"/api/runs/{rid}/review", {"digest": digest, "comment": "Checked"})
+            preview = carol.get(f"/api/runs/{rid}/client-preview").json()
+            checked = self._post_json(carol, f"/api/runs/{rid}/review", {
+                "digest": digest, "comment": "Checked", "client_version": preview["client_version"],
+                "client_content_hash": preview["content_hash"],
+            })
+            self.assertEqual(checked.status_code, 200)
             self._post_json(adm, f"/api/admin/users/{self.carol_id}/release-permission", {"can_release_report": True})
             self.assertEqual(
                 self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.carol_id), "role": "release_admin"}).status_code,
@@ -758,3 +815,161 @@ class SwePlanEndToEndTests(SimpleTestCase):
                 os.environ.pop("COVENANT_PACKET_SIGNING_KEY", None)
             else:
                 os.environ["COVENANT_PACKET_SIGNING_KEY"] = prev_key
+
+    def test_security_milestone2_http_recovery_audit_mask_atomic_sync_and_client_delivery(self):
+        from unittest.mock import patch
+
+        from deals.auth_service import load_request_actor, set_user_release_capability
+
+        alice = self._login_client(self.alice_u.email)
+        carol = self._login_client(self.carol_u.email)
+        adm = self._login_client(self.admin_u.email)
+
+        # 1. S08 strict bool checks + shared-DB atomic rollback on Django/domain sync failure
+        self.assertEqual(
+            self._post_json(adm, f"/api/admin/users/{self.carol_id}/release-permission", {"can_release_report": "false"}).status_code,
+            400,
+        )
+        adm_actor = load_request_actor(self.admin_u, self.db_url)
+        with patch("deals.auth_service._release_permission", side_effect=RuntimeError("simulated django sync failure")):
+            with self.assertRaises(RuntimeError):
+                set_user_release_capability(
+                    target_user_id=self.carol_id,
+                    can_release=True,
+                    actor=adm_actor,
+                    db_url=self.db_url,
+                )
+        carol_user = User.objects.get(id=self.carol_u.id)
+        self.assertFalse(carol_user.has_perm("deals.release_report"))
+        with psycopg.connect(self.db_url) as conn:
+            self.assertFalse(
+                conn.execute("SELECT can_release_report FROM users WHERE id = %s;", (str(self.carol_id),)).fetchone()[0]
+            )
+
+        # 2. Create case, assign reviewer + release_admin, run workflow to completion
+        created = self._post_json(
+            alice,
+            "/api/cases",
+            {
+                "company_name": "HTTP M2 Precision Inc.",
+                "intake_answers": {
+                    "industry": "industrial_machinery",
+                    "geography": "US",
+                    "ebitda_period": "FY",
+                    "revenue": "32000000",
+                    "ebitda": "4800000",
+                    "cash": "0",
+                    "business_description": "Industrial machinery manufacturer",
+                },
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        cid = created.json()["case_id"]
+        self.created_case_ids.append(cid)
+        v2 = self._post_json(
+            alice,
+            f"/api/cases/{cid}/profiles",
+            {
+                "base_version": 1,
+                "partial": True,
+                "intake_answers": {
+                    "preferred_equity": "50000.01",
+                    "adjustment_items": [
+                        {
+                            "category": "non_recurring_charges",
+                            "amount": "200000",
+                            "description": "Plant relocation",
+                            "evidence_quote": "INTERNAL_HTTP_QUOTE_SECRET",
+                        }
+                    ],
+                },
+            },
+        )
+        self.assertEqual(v2.status_code, 201, v2.content)
+        self.assertEqual(
+            self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.carol_id), "role": "reviewer"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.admin_id), "role": "release_admin"}).status_code,
+            200,
+        )
+
+        r = self._post_json(alice, f"/api/cases/{cid}/runs", {}).json()
+        rid = r["run_id"]
+        self.created_threads.append(r["thread_id"])
+
+        # S04: Delete chat_messages so GET /api/runs/<id> detects unsynced pending prompt without mutating DB
+        with psycopg.connect(self.db_url) as conn:
+            conn.execute("DELETE FROM chat_messages WHERE run_id = %s;", (rid,))
+            conn.commit()
+        g1 = alice.get(f"/api/runs/{rid}")
+        g2 = alice.get(f"/api/runs/{rid}")
+        self.assertTrue(g1.json()["needs_recovery"])
+        self.assertTrue(g2.json()["needs_recovery"])
+        with psycopg.connect(self.db_url) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM chat_messages WHERE run_id = %s;", (rid,)).fetchone()[0], 0)
+        self.assertEqual(self._post_json(carol, f"/api/runs/{rid}/recover", {}).status_code, 403)
+        rec = self._post_json(alice, f"/api/runs/{rid}/recover", {})
+        self.assertEqual(rec.status_code, 200)
+        self.assertFalse(rec.json()["needs_recovery"])
+        prompt_id = rec.json()["pending_action"]["prompt_id"]
+
+        t1 = self._post_json(alice, f"/api/runs/{rid}/messages", {"client_message_id": f"m1-{uuid4().hex}", "prompt_id": prompt_id, "answer": "industrial_machinery"}).json()
+        t2 = self._post_json(alice, f"/api/runs/{rid}/messages", {"client_message_id": f"m2-{uuid4().hex}", "prompt_id": t1["pending_action"]["prompt_id"], "answer": t1["pending_action"]["payload"]["selected_peers"]}).json()
+        self.assertEqual(t2["status"], "completed")
+
+        # Pre-release client-report download blocked; submit & review with sensitive comment -> S05 masks comment globally
+        self.assertEqual(adm.get(f"/api/runs/{rid}/client-report").status_code, 409)
+        pkt = self._post_json(alice, f"/api/runs/{rid}/submit", {}).json()
+        digest = pkt["digest"]
+        preview = carol.get(f"/api/runs/{rid}/client-preview").json()
+        secret_comment = f"HTTP_SECRET_REVIEW_{uuid4().hex[:8]}"
+        self.assertEqual(
+            self._post_json(
+                carol,
+                f"/api/runs/{rid}/review",
+                {
+                    "digest": digest,
+                    "comment": secret_comment,
+                    "client_version": preview["client_version"],
+                    "client_content_hash": preview["content_hash"],
+                },
+            ).status_code,
+            200,
+        )
+        # Global admin audit JSON and HTML never expose free-text review comment
+        audit_json = adm.get("/api/admin/audit-logs").json()
+        self.assertNotIn(secret_comment, json.dumps(audit_json))
+        admin_html = adm.get("/admin-console/").content.decode("utf-8")
+        self.assertNotIn(secret_comment, admin_html)
+
+        # Reviewer still denied client-report; Admin releases with pinned preview hash -> downloads exact client MD with no-store headers
+        self.assertEqual(carol.get(f"/api/runs/{rid}/client-report").status_code, 403)
+        rel = self._post_json(
+            adm,
+            f"/api/runs/{rid}/release",
+            {
+                "digest": digest,
+                "acknowledge_warnings": True,
+                "client_version": preview["client_version"],
+                "client_content_hash": preview["content_hash"],
+            },
+        )
+        self.assertEqual(rel.status_code, 200)
+        self.assertEqual(adm.get(f"/api/runs/{rid}/client-report").status_code, 409)
+        client_dl = adm.get(f"/api/runs/{rid}/client-report?version={preview['client_version']}")
+        self.assertEqual(client_dl.status_code, 200)
+        self.assertIn("no-store", client_dl["Cache-Control"])
+        self.assertEqual(client_dl["X-Content-Type-Options"], "nosniff")
+        dl_text = client_dl.content.decode("utf-8")
+        self.assertIn("$4,800,000.00", dl_text)
+        self.assertIn("$5,000,000.00", dl_text)
+        self.assertIn("Missing / Not Provided", dl_text)
+        self.assertIn("Enterprise Value Only", dl_text)
+        self.assertNotIn("INTERNAL_HTTP_QUOTE_SECRET", dl_text)
+        self.assertNotIn(secret_comment, dl_text)
+        # Internal markdown export remains available to case members with internal notes intact
+        internal_md = alice.get(f"/api/runs/{rid}/exports/md")
+        self.assertEqual(internal_md.status_code, 200)
+        self.assertIn("INTERNAL_HTTP_QUOTE_SECRET", internal_md.content.decode("utf-8"))

@@ -1,0 +1,6 @@
+# Inputs for the Windows x64 CPython 3.12 demo installation.
+-r requirements.txt
+-r ../web/requirements.txt
+# Build the local project with --no-build-isolation after installing this lock.
+hatchling
+editables

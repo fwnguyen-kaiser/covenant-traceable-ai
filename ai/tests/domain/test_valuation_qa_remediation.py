@@ -273,7 +273,7 @@ def test_normalization_and_cross_surface_packet_consistency():
     adj_state.update(valuation_node(adj_state))
     adj_exp = explain_node(adj_state)
     assert "[owner_compensation] Excess owner pay above replacement rate" in adj_exp["explanation"]
-    assert 'Verified Quote: "$400,000 USD excess owner pay"' in adj_exp["explanation"]
+    assert 'Matched Quote: "$400,000 USD excess owner pay"' in adj_exp["explanation"]
 
     fp = build_fact_pack(adj_state)
     assert "implied_ev_arithmetic_mid" in fp.facts

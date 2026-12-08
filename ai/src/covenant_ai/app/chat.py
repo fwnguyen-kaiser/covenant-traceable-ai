@@ -9,11 +9,24 @@ from uuid import UUID
 import psycopg
 
 from covenant_ai.app.authz import ActorContext, AuthorizationService
-from covenant_ai.app.cases import CaseService
-from covenant_ai.app.errors import ConflictAppError, RunNotFoundError, ValidationAppError
+from covenant_ai.app.cases import CaseService, validate_clarification, validate_web_intake_payload
+from covenant_ai.app.errors import (
+    ConflictAppError,
+    RateLimitAppError,
+    RunNotFoundError,
+    ValidationAppError,
+)
 from covenant_ai.app.runs import ValuationRunnerService
+from covenant_ai.app.telemetry import emit_security_event
 from covenant_ai.domain.intake import create_company_profile_from_intake
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
+
+MAX_CHAT_ANSWER_CHARS = 4000
+MAX_CLIENT_MSG_ID_CHARS = 128
+MAX_ACTIVE_RUNS_PER_ACTOR = 5
+MAX_RUN_STARTS_PER_WINDOW = 20
+RUN_RATE_WINDOW_SECONDS = 600
+MAX_CHAT_HISTORY_LIMIT = 200
 
 
 def _prompt_to_body(action: str, payload: dict[str, Any]) -> str:
@@ -123,6 +136,55 @@ class AgentChatService:
         ).fetchone()
         return _row_to_msg(row)
 
+    def _enforce_run_start_budget(self, actor: ActorContext) -> None:
+        """Limit concurrent active runs and per-window run starts per actor."""
+        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
+            active_cnt = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM analysis_runs r
+                JOIN audit_logs l
+                  ON l.entity_type = 'analysis_runs' AND l.entity_id = r.id AND l.action = 'run_started'
+                WHERE r.status = 'running' AND l.actor_id = %s;
+                """,
+                (str(actor.user_id),),
+            ).fetchone()[0]
+            if int(active_cnt or 0) >= MAX_ACTIVE_RUNS_PER_ACTOR:
+                emit_security_event(
+                    "run_rate_limited",
+                    outcome="throttled",
+                    actor_id=str(actor.user_id),
+                    reason_code="active_runs_cap_reached",
+                    attempt_count=int(active_cnt or 0),
+                )
+                raise RateLimitAppError(
+                    f"Maximum active runs ({MAX_ACTIVE_RUNS_PER_ACTOR}) reached; complete or pause existing runs first.",
+                    retry_after_s=30,
+                )
+            recent_cnt = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM audit_logs
+                WHERE actor_id = %s
+                  AND entity_type = 'analysis_runs'
+                  AND action = 'run_started'
+                  AND created_at >= CURRENT_TIMESTAMP - make_interval(secs => %s);
+                """,
+                (str(actor.user_id), RUN_RATE_WINDOW_SECONDS),
+            ).fetchone()[0]
+            if int(recent_cnt or 0) >= MAX_RUN_STARTS_PER_WINDOW:
+                emit_security_event(
+                    "run_rate_limited",
+                    outcome="throttled",
+                    actor_id=str(actor.user_id),
+                    reason_code="run_start_window_cap_reached",
+                    attempt_count=int(recent_cnt or 0),
+                )
+                raise RateLimitAppError(
+                    "Run start rate limit reached; wait a moment before starting additional runs.",
+                    retry_after_s=60,
+                )
+
     def start_run_for_case(
         self,
         actor: ActorContext,
@@ -142,9 +204,9 @@ class AgentChatService:
         ):
             raise ConflictAppError("The profile changed. Reload and check the latest version before starting.")
         if intake_overrides is not None:
-            answers = dict(intake_overrides)
+            answers = validate_web_intake_payload(intake_overrides)
             try:
-                create_company_profile_from_intake(answers)
+                create_company_profile_from_intake(answers, trusted_server_metadata=False)
             except ValueError as exc:
                 raise ValidationAppError(
                     str(exc),
@@ -156,6 +218,8 @@ class AgentChatService:
             profile_id = case_rec.latest_profile.profile_id
         else:
             raise ValidationAppError("Create or supply target profile details before starting a run.")
+
+        self._enforce_run_start_budget(actor)
 
         step = self.runner.start_run(
             intake_answers=answers,
@@ -200,7 +264,7 @@ class AgentChatService:
         return self.get_run_chat_state(actor, step.run_id)
 
     def get_run_chat_state(self, actor: ActorContext, run_id: UUID) -> dict[str, Any]:
-        """Return case-authorized run status, live pending prompt from checkpoint, and chat history."""
+        """Return case-authorized read-only run status, pending snapshot prompt, and chat history."""
         case_id = self.authz.resolve_case_id_for_run(run_id)
         self.authz.require_can_view_case(actor, case_id)
 
@@ -241,11 +305,14 @@ class AgentChatService:
         has_packet = bool(row[6])
         pending_dict: dict[str, Any] | None = None
         checkpoint_traces: list[dict[str, Any]] | None = None
+        needs_recovery = False
+        messages_out = [_row_to_msg(m) for m in msg_rows]
+
         if status == "running" and thread_id:
-            rec = self.runner.inspect_or_recover_run(thread_id, actor_id=actor.user_id)
-            if rec is not None:
+            snap_info = self.runner.inspect_run_snapshot(thread_id)
+            if snap_info is not None:
+                rec, needs_recovery = snap_info
                 status = rec.status
-                has_packet = has_packet or rec.packet is not None
                 raw_traces = rec.state.get("trace_steps")
                 if isinstance(raw_traces, list) and raw_traces:
                     checkpoint_traces = [dict(t) for t in raw_traces if isinstance(t, dict)]
@@ -263,41 +330,29 @@ class AgentChatService:
                         }
                     for prompt, message, digest, answer in receipts:
                         if prompt == rec.pending_prompt.prompt_id:
-                            # Before prompt IDs were required, some clients submitted
-                            # null here. Preserve the input used to identify that command.
                             original = None if _command_hash(None, answer) == digest else prompt
                             pending_dict["pending_reply"] = {
                                 "client_message_id": message, "prompt_id": original, "answer": answer,
                             }
                             break
-                    # Ensure pending prompt is reflected in chat_messages if lost on pre-write crash
-                    has_prompt_msg = any(m[4] == rec.pending_prompt.prompt_id for m in msg_rows)
-                    if not has_prompt_msg:
-                        with psycopg.connect(self.db_url, connect_timeout=5) as conn2:
-                            self._append_message(
-                                conn2,
-                                run_id=run_id,
-                                sender_type="agent",
-                                sender_id=None,
-                                message_type="prompt",
-                                prompt_id=rec.pending_prompt.prompt_id,
-                                body=_prompt_to_body(rec.pending_prompt.action, rec.pending_prompt.payload),
-                                payload={
-                                    "action": rec.pending_prompt.action,
-                                    "prompt_id": rec.pending_prompt.prompt_id,
-                                    **rec.pending_prompt.payload,
-                                },
-                            )
-                            conn2.commit()
-                            msg_rows = conn2.execute(
-                                """
-                                SELECT id, seq_no, sender_type, message_type, prompt_id, client_message_id, body, payload, created_at
-                                FROM chat_messages
-                                WHERE run_id = %s
-                                ORDER BY seq_no ASC;
-                                """,
-                                (str(run_id),),
-                            ).fetchall()
+                    # Surface snapshot prompt transiently in GET view without mutating chat_messages table
+                    if not any(m[4] == rec.pending_prompt.prompt_id for m in msg_rows):
+                        needs_recovery = True
+                        messages_out.append({
+                            "id": f"snapshot-{rec.pending_prompt.prompt_id}",
+                            "seq_no": (messages_out[-1]["seq_no"] + 1) if messages_out else 1,
+                            "sender_type": "agent",
+                            "message_type": "prompt",
+                            "prompt_id": rec.pending_prompt.prompt_id,
+                            "client_message_id": None,
+                            "body": _prompt_to_body(rec.pending_prompt.action, rec.pending_prompt.payload),
+                            "payload": {
+                                "action": rec.pending_prompt.action,
+                                "prompt_id": rec.pending_prompt.prompt_id,
+                                **rec.pending_prompt.payload,
+                            },
+                            "created_at": row[8].isoformat() if row[8] else "",
+                        })
 
         studio_meta = self._build_studio_metadata(
             run_id=run_id,
@@ -316,13 +371,85 @@ class AgentChatService:
             "status": status,
             "review_status": str(row[4] or "draft"),
             "has_packet": has_packet,
+            "needs_recovery": needs_recovery,
             "review_comment": row[7],
             "started_at": row[8].isoformat() if row[8] else None,
             "finished_at": row[9].isoformat() if row[9] else None,
             "pending_action": pending_dict,
-            "messages": [_row_to_msg(m) for m in msg_rows],
+            "messages": messages_out,
             **studio_meta,
         }
+
+    def recover_run(self, actor: ActorContext, run_id: UUID) -> dict[str, Any]:
+        """Explicitly authorize and execute durable crash recovery for an interrupted run."""
+        case_id = self.authz.resolve_case_id_for_run(run_id)
+        access = self.authz.require_can_mutate_case_analysis(actor, case_id)
+        if access.case_status == "archived":
+            raise ConflictAppError("Restore the case before recovering a run.")
+
+        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
+            row = conn.execute("SELECT thread_id, status FROM analysis_runs WHERE id = %s;", (str(run_id),)).fetchone()
+            if row is None:
+                raise RunNotFoundError("Run not found.")
+            thread_id = str(row[0])
+
+        rec = self.runner.inspect_or_recover_run(thread_id, actor_id=actor.user_id)
+        if rec is None:
+            raise ConflictAppError("Run requires interactive legacy confirmation.")
+
+        with self.runner.repo.thread_lock(thread_id), psycopg.connect(self.db_url, connect_timeout=5) as conn2:
+            existing_msgs = conn2.execute(
+                "SELECT message_type, prompt_id FROM chat_messages WHERE run_id = %s;",
+                (str(run_id),),
+            ).fetchall()
+            if rec.pending_prompt is not None:
+                if not any(m[1] == rec.pending_prompt.prompt_id for m in existing_msgs):
+                    self._append_message(
+                        conn2,
+                        run_id=run_id,
+                        sender_type="agent",
+                        sender_id=None,
+                        message_type="prompt",
+                        prompt_id=rec.pending_prompt.prompt_id,
+                        body=_prompt_to_body(rec.pending_prompt.action, rec.pending_prompt.payload),
+                        payload={
+                            "action": rec.pending_prompt.action,
+                            "prompt_id": rec.pending_prompt.prompt_id,
+                            **rec.pending_prompt.payload,
+                        },
+                    )
+            elif rec.terminal:
+                if not any(m[0] in {"draft_link", "status"} for m in existing_msgs):
+                    self._append_message(
+                        conn2,
+                        run_id=run_id,
+                        sender_type="agent",
+                        sender_id=None,
+                        message_type="draft_link" if rec.packet else "status",
+                        body=(
+                            "Valuation draft packet completed and frozen."
+                            if rec.packet
+                            else str(rec.state.get("explanation") or f"Run finished ({rec.status}).")
+                        ),
+                        payload={"status": rec.status, "has_packet": rec.packet is not None},
+                    )
+            conn2.execute(
+                """
+                INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
+                VALUES (%s, 'run_recovered', 'analysis_runs', %s, %s::jsonb);
+                """,
+                (str(actor.user_id), str(run_id), json.dumps({"status": rec.status})),
+            )
+            conn2.commit()
+        emit_security_event(
+            "run_recovery_completed",
+            outcome="ok",
+            actor_id=str(actor.user_id),
+            case_id=str(case_id),
+            run_id=str(run_id),
+            recovery_status=rec.status,
+        )
+        return self.get_run_chat_state(actor, run_id)
 
     def _build_studio_metadata(
         self,
@@ -445,10 +572,20 @@ class AgentChatService:
     ) -> dict[str, Any]:
         """Execute one idempotent chat turn reconciled cleanly against LangGraph checkpoints."""
         clean_cmid = (client_message_id or "").strip()
-        if not clean_cmid:
+        if not clean_cmid or len(clean_cmid) > MAX_CLIENT_MSG_ID_CHARS:
             raise ValidationAppError(
-                "client_message_id is required.",
-                field_errors={"client_message_id": "Required for idempotent turn delivery."},
+                f"client_message_id is required (max {MAX_CLIENT_MSG_ID_CHARS} chars).",
+                field_errors={"client_message_id": "Valid client_message_id required."},
+            )
+        if isinstance(answer, str) and len(answer) > MAX_CHAT_ANSWER_CHARS:
+            raise ValidationAppError(
+                f"Answer text exceeds maximum length ({MAX_CHAT_ANSWER_CHARS} chars).",
+                field_errors={"answer": f"Keep response within {MAX_CHAT_ANSWER_CHARS} characters."},
+            )
+        if len(json.dumps(answer, default=str)) > MAX_CHAT_ANSWER_CHARS * 4:
+            raise ValidationAppError(
+                "Answer payload exceeds bounded size.",
+                field_errors={"answer": "Answer payload too large."},
             )
 
         case_id = self.authz.resolve_case_id_for_run(run_id)
@@ -516,6 +653,8 @@ class AgentChatService:
                     raise ConflictAppError(
                         f"Stale or mismatched prompt_id {prompt_id!r}; expected {rec.pending_prompt.prompt_id!r}."
                     )
+                if rec.pending_prompt.action == "intake_clarify":
+                    validate_clarification(rec.pending_prompt.payload, answer)
                 used_prompt_id = prompt_id
                 if conn.execute(
                     "SELECT 1 FROM run_commands WHERE run_id=%s AND prompt_id=%s AND status='pending'",

@@ -10,8 +10,9 @@ from decimal import Decimal
 from pathlib import Path
 
 from covenant_ai.domain.evidence import FailureReasonCode, FailureStage, ProviderFailure
-from covenant_ai.providers.edgar_client import TransportFn, default_urllib_transport
+from covenant_ai.providers.edgar_client import TransportFn, default_urllib_transport, validate_provider_url
 from covenant_ai.providers.edgar_errors import (
+    EgressPolicyError,
     MalformedSourceError,
     MissingEvidenceError,
     NetworkTransientError,
@@ -290,7 +291,11 @@ class PriceSnapshotStore:
             )
             return None
         try:
+            validate_provider_url(url)
             raw = self._raw_transport(url, {"User-Agent": "Mozilla/5.0"}, 15.0)
+        except (EgressPolicyError, MalformedSourceError) as exc:
+            self._last_yahoo_error = exc.failure
+            raise
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             failure, _ = classify_provider_exception(
                 exc,

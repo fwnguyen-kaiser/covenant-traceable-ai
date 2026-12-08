@@ -24,7 +24,12 @@ from covenant_ai.app.errors import (
 from covenant_ai.domain.models import ExplainMode, FinancialDatapoint, SourceType
 from covenant_ai.graph import workflow
 from covenant_ai.graph.checkpointer import open_postgres_checkpointer
-from covenant_ai.llm.client import LLMClient, build_default_llm_client
+from covenant_ai.llm.client import (
+    LLMClient,
+    build_default_llm_client,
+    require_local_client,
+    suppress_external_tracing,
+)
 from covenant_ai.providers.db_schema import normalize_db_url
 from covenant_ai.providers.postgres import PostgresMarketDataProvider
 from covenant_ai.providers.postgres_repo import PostgresCaseRepository
@@ -178,6 +183,7 @@ class ValuationRunnerService:
         self.provider = provider or PostgresMarketDataProvider(
             db_url=self.db_url, allow_on_demand_yahoo=True
         )
+        require_local_client(llm_client)
         self.llm_client = llm_client
 
     def _resolve_llm_and_mode(
@@ -234,7 +240,7 @@ class ValuationRunnerService:
             if state.get("valuation") and state.get("integrity_version") == 2:
                 from covenant_ai.app.reviews import ReviewService
 
-                packet = ReviewService(self.repo).get_frozen_packet(thread_id)
+                packet = ReviewService(self.repo).get_frozen_packet_internal(thread_id)
             else:
                 packet = None
             return RunStepResult(
@@ -279,6 +285,18 @@ class ValuationRunnerService:
                 "Free-text intake needs a local extraction client. Use structured intake inputs."
             )
 
+        from covenant_ai.app.cases import CaseService, validate_web_intake_payload
+
+        if profile_id is not None:
+            if case_id is None or intake_answers is None:
+                raise ValidationAppError("A saved profile requires the matching case and answers.")
+            saved = CaseService(self.repo).get_profile_version(case_id, profile_id=profile_id)
+            if (intake_answers != saved.intake_answers
+                    and validate_web_intake_payload(intake_answers) != saved.intake_answers):
+                raise ValidationAppError("Reload the saved profile or supply a separate override.")
+            intake_answers = saved.intake_answers
+        elif intake_answers is not None:
+            intake_answers = validate_web_intake_payload(intake_answers)
         resolved_tid = thread_id or f"run-{uuid4().hex}"
         config = {"configurable": {"thread_id": resolved_tid}}
 
@@ -298,6 +316,12 @@ class ValuationRunnerService:
                 {"raw_input": raw_input} if raw_input else {"intake_answers": dict(intake_answers or {})}
             )
             init_state.update(integrity_version=2, explain_mode=mode)
+            origin = {"thread_id": resolved_tid, "actor": str(actor_id or "local"),
+                      "profile_id": str(profile_id) if profile_id else None, "turn_index": 0}
+            if raw_input:
+                init_state["intake_turns"] = [{**origin, "source": "initial_raw", "text": raw_input}]
+            else:
+                init_state["intake_records"] = [{**origin, "fields": dict(intake_answers or {})}]
             try:
                 state = app.invoke(init_state, config=config)
                 return self._sync_and_maybe_finalize(
@@ -321,6 +345,54 @@ class ValuationRunnerService:
                         conn.execute("DELETE FROM checkpoints WHERE thread_id=%s;", (resolved_tid,))
                         conn.commit()
                 raise
+
+    def inspect_run_snapshot(self, thread_id: str) -> tuple[RunStepResult, bool] | None:
+        """Read-only checkpoint + DB inspection that never invokes graph work or mutates storage."""
+        config = {"configurable": {"thread_id": thread_id}}
+        with open_postgres_checkpointer(self.db_url, setup=False) as checkpointer:
+            app = workflow.create_valuation_graph(
+                self.provider,
+                checkpointer=checkpointer,
+                llm_client=self.llm_client,
+                default_explain_mode=ExplainMode.DETERMINISTIC.value,
+            )
+            snap = app.get_state(config)
+            if not snap.created_at:
+                return None
+
+        run_row = self.repo.get_run_by_thread_id(thread_id)
+        run_id = run_row[0] if run_row else None
+        case_id = run_row[1] if run_row else None
+        db_status = run_row[2] if run_row else "running"
+        terminal = bool(run_row and db_status != "running")
+        state = dict(snap.values or {})
+        pending = _extract_pending_prompt(thread_id, snap) if not terminal else None
+        legacy_needs_confirm = bool(
+            not terminal
+            and state.get("company_profile") is not None
+            and not state.get("integrity_version")
+        )
+        needs_recovery = bool(
+            not terminal
+            and (
+                legacy_needs_confirm
+                or (pending is None and getattr(snap, "next", None))
+                or (pending is None and not getattr(snap, "next", None) and run_id is not None)
+            )
+        )
+        return (
+            RunStepResult(
+                thread_id=thread_id,
+                case_id=case_id,
+                run_id=run_id,
+                status=db_status,
+                terminal=terminal,
+                state=state,
+                pending_prompt=pending,
+                packet=None,
+            ),
+            needs_recovery,
+        )
 
     def inspect_or_recover_run(
         self,
@@ -382,7 +454,7 @@ class ValuationRunnerService:
             if state.get("valuation") and state.get("integrity_version") == 2:
                 from covenant_ai.app.reviews import ReviewService
 
-                packet = ReviewService(self.repo).get_frozen_packet(thread_id)
+                packet = ReviewService(self.repo).get_frozen_packet_internal(thread_id)
             else:
                 packet = None
             return RunStepResult(
@@ -447,6 +519,7 @@ class ValuationRunnerService:
                     )
                 raise ValueError(f"Thread {thread_id!r} is not waiting on an HITL prompt.")
 
+            config["configurable"]["reply_actor"] = str(actor_id or "local")
             state = app.invoke(Command(resume=decision), config=config)
             return self._sync_and_maybe_finalize(
                 app, config, thread_id, state, case_id=case_id, actor_id=actor_id

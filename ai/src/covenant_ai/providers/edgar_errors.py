@@ -77,6 +77,14 @@ class NetworkTransientError(ProviderFailureMixin, RuntimeError):
         RuntimeError.__init__(self, failure.message)
 
 
+class EgressPolicyError(ProviderFailureMixin, ValueError):
+    """Raised when an outbound provider URL violates scheme, host, or redirect allowlists."""
+
+    def __init__(self, failure: ProviderFailure) -> None:
+        ProviderFailureMixin.__init__(self, failure)
+        ValueError.__init__(self, failure.message)
+
+
 def classify_provider_exception(
     exc: BaseException,
     *,

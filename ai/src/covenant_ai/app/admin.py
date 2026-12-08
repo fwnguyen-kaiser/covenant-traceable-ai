@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from uuid import UUID
 
@@ -17,12 +19,63 @@ from covenant_ai.app.errors import (
     ValidationAppError,
 )
 
+# Per-event governance allowlist preventing case-scoped free-text leaks to global admins (S05).
+AUDIT_LOG_DETAIL_ALLOWLIST: dict[str, frozenset[str]] = {
+    "user_created": frozenset({"email", "role", "can_release_report"}),
+    "user_provisioned": frozenset({"email", "role", "can_release_report"}),
+    "legacy_user_activated": frozenset({"email"}),
+    "user_updated": frozenset({"role", "is_active"}),
+    "user_release_permission_changed": frozenset({"email", "can_release_report"}),
+    "case_created": frozenset({"draft", "management_mode"}),
+    "case_renamed": frozenset({"status"}),
+    "case_archived": frozenset({"status"}),
+    "case_restored": frozenset({"status"}),
+    "case_hard_deleted": frozenset({"case_id"}),
+    "case_member_assigned": frozenset({"user_id", "role"}),
+    "case_member_revoked": frozenset({"user_id"}),
+    "profile_version_created": frozenset({"version", "profile_id"}),
+    "run_started": frozenset({"thread_id", "status"}),
+    "run_recovered": frozenset({"status"}),
+    "report_submitted": frozenset({"digest", "event_hash"}),
+    "report_reviewed": frozenset({"digest", "event_hash", "has_comment"}),
+    "report_changes_requested": frozenset({"digest", "event_hash", "has_comment"}),
+    "report_released": frozenset({"digest", "event_hash", "audit_verdict", "warnings_acknowledged"}),
+    "client_report_downloaded": frozenset({"digest", "client_artifact_hash", "format"}),
+}
+
+
+def project_audit_detail(action: str, detail: Any) -> dict[str, Any]:
+    """Project global audit_logs detail cleanly via per-event allowlist (masks free-text comments/case data)."""
+    if not isinstance(detail, dict):
+        return {}
+    allowed = AUDIT_LOG_DETAIL_ALLOWLIST.get(str(action))
+    if not allowed:
+        return {}
+    projected: dict[str, Any] = {}
+    for k in allowed:
+        if k in detail:
+            val = detail[k]
+            if isinstance(val, (bool, int, float, type(None))):
+                projected[k] = val
+            else:
+                projected[k] = str(val)[:200]
+    return projected
+
 
 class AdminIdentityService:
     """Server-side administrative service separating general admin CRUD from release grants."""
 
     def __init__(self, db_url: str) -> None:
         self.db_url = db_url
+
+    @contextmanager
+    def _conn_scope(self, conn: Any | None = None) -> Iterator[Any]:
+        if conn is not None:
+            yield conn
+        else:
+            with psycopg.connect(self.db_url, connect_timeout=5) as owned:
+                yield owned
+                owned.commit()
 
     def list_users(self, actor: ActorContext) -> list[dict[str, Any]]:
         actor.ensure_active()
@@ -58,6 +111,7 @@ class AdminIdentityService:
         actor_id: UUID | None = None,
         is_active: bool = True,
         can_release_report: bool = False,
+        conn: Any | None = None,
     ) -> UUID:
         """Create a verified domain user linked 1:1 to an auth_user row."""
         clean_email = (email or "").strip().lower()
@@ -66,12 +120,14 @@ class AdminIdentityService:
             raise ValidationAppError("Valid email is required.", field_errors={"email": "Valid email required."})
         if clean_role not in GLOBAL_ROLES:
             raise ValidationAppError("Unsupported role.", field_errors={"role": "Choose analyst, reviewer, or admin."})
+        if not isinstance(is_active, bool) or not isinstance(can_release_report, bool):
+            raise ValidationAppError("is_active and can_release_report must be booleans.")
 
-        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
-            existing = conn.execute("SELECT id FROM users WHERE LOWER(email) = %s;", (clean_email,)).fetchone()
+        with self._conn_scope(conn) as db:
+            existing = db.execute("SELECT id FROM users WHERE LOWER(email) = %s;", (clean_email,)).fetchone()
             if existing is not None:
                 raise ConflictAppError(f"User with email {clean_email!r} already exists.")
-            row = conn.execute(
+            row = db.execute(
                 """
                 INSERT INTO users (
                     email, password_hash, role, is_active, can_release_report,
@@ -82,7 +138,7 @@ class AdminIdentityService:
                 (clean_email, password_hash, clean_role, is_active, can_release_report, django_user_id),
             ).fetchone()
             uid = UUID(str(row[0]))
-            conn.execute(
+            db.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
                 VALUES (%s, 'user_created', 'users', %s, %s::jsonb);
@@ -93,7 +149,6 @@ class AdminIdentityService:
                     json.dumps({"email": clean_email, "role": clean_role, "can_release_report": can_release_report}),
                 ),
             )
-            conn.commit()
         return uid
 
     def activate_legacy_user(
@@ -103,13 +158,14 @@ class AdminIdentityService:
         django_user_id: int,
         password_hash: str,
         actor_id: UUID | None = None,
+        conn: Any | None = None,
     ) -> None:
         """Bind a verified Django credential to a pre-existing legacy public.users UUID."""
-        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
-            row = conn.execute("SELECT id, email FROM users WHERE id = %s FOR UPDATE;", (str(user_id),)).fetchone()
+        with self._conn_scope(conn) as db:
+            row = db.execute("SELECT id, email FROM users WHERE id = %s FOR UPDATE;", (str(user_id),)).fetchone()
             if row is None:
                 raise NotFoundAppError("User not found.")
-            conn.execute(
+            db.execute(
                 """
                 UPDATE users
                 SET django_user_id = %s, password_hash = %s, credentials_verified = TRUE
@@ -117,14 +173,13 @@ class AdminIdentityService:
                 """,
                 (django_user_id, password_hash, str(user_id)),
             )
-            conn.execute(
+            db.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
                 VALUES (%s, 'legacy_user_activated', 'users', %s, %s::jsonb);
                 """,
                 (str(actor_id) if actor_id else None, str(user_id), json.dumps({"email": row[1]})),
             )
-            conn.commit()
 
     def update_user_account(
         self,
@@ -133,25 +188,28 @@ class AdminIdentityService:
         role: str | None = None,
         is_active: bool | None = None,
         actor_id: UUID,
+        conn: Any | None = None,
     ) -> dict[str, Any]:
         """Update basic role/lock status without ever touching can_release_report."""
-        if role is not None and role not in GLOBAL_ROLES:
+        if role is not None and (not isinstance(role, str) or role not in GLOBAL_ROLES):
             raise ValidationAppError("Invalid role.", field_errors={"role": "Choose analyst, reviewer, or admin."})
+        if is_active is not None and not isinstance(is_active, bool):
+            raise ValidationAppError("is_active must be a strict JSON boolean.", field_errors={"is_active": "Boolean required."})
 
-        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
-            row = conn.execute(
+        with self._conn_scope(conn) as db:
+            row = db.execute(
                 "SELECT id, role, is_active, can_release_report, django_user_id FROM users WHERE id = %s FOR UPDATE;",
                 (str(target_user_id),),
             ).fetchone()
             if row is None:
                 raise NotFoundAppError("User not found.")
             new_role = role if role is not None else str(row[1])
-            new_active = bool(is_active) if is_active is not None else bool(row[2])
-            conn.execute(
+            new_active = is_active if is_active is not None else bool(row[2])
+            db.execute(
                 "UPDATE users SET role = %s, is_active = %s WHERE id = %s;",
                 (new_role, new_active, str(target_user_id)),
             )
-            conn.execute(
+            db.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
                 VALUES (%s, 'user_updated', 'users', %s, %s::jsonb);
@@ -162,7 +220,6 @@ class AdminIdentityService:
                     json.dumps({"role": new_role, "is_active": new_active}),
                 ),
             )
-            conn.commit()
         return {
             "user_id": str(target_user_id),
             "role": new_role,
@@ -177,17 +234,23 @@ class AdminIdentityService:
         target_user_id: UUID,
         can_release: bool,
         actor_id: UUID,
-    ) -> None:
+        conn: Any | None = None,
+    ) -> Any:
         """Dedicated audited grant/revocation for report.release capability."""
-        with psycopg.connect(self.db_url, connect_timeout=5) as conn:
-            row = conn.execute("SELECT id, email FROM users WHERE id = %s FOR UPDATE;", (str(target_user_id),)).fetchone()
+        if not isinstance(can_release, bool):
+            raise ValidationAppError("can_release_report must be a boolean.")
+        with self._conn_scope(conn) as db:
+            row = db.execute(
+                "SELECT id, email, django_user_id FROM users WHERE id = %s FOR UPDATE;",
+                (str(target_user_id),),
+            ).fetchone()
             if row is None:
                 raise NotFoundAppError("User not found.")
-            conn.execute(
+            db.execute(
                 "UPDATE users SET can_release_report = %s WHERE id = %s;",
-                (bool(can_release), str(target_user_id)),
+                (can_release, str(target_user_id)),
             )
-            conn.execute(
+            db.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
                 VALUES (%s, 'user_release_permission_changed', 'users', %s, %s::jsonb);
@@ -195,10 +258,10 @@ class AdminIdentityService:
                 (
                     str(actor_id),
                     str(target_user_id),
-                    json.dumps({"email": row[1], "can_release_report": bool(can_release)}),
+                    json.dumps({"email": row[1], "can_release_report": can_release}),
                 ),
             )
-            conn.commit()
+            return row[2]
 
     def list_admin_cases(self, *, only_unowned: bool = False) -> list[dict[str, Any]]:
         """Expose governance metadata (never deal numbers or narratives) for admin assignments."""
@@ -251,8 +314,13 @@ class AdminIdentityService:
         actor_id: UUID,
         set_owner_if_unowned: bool = False,
     ) -> None:
-        if role not in MEMBERSHIP_ROLES:
+        if not isinstance(role, str) or role not in MEMBERSHIP_ROLES:
             raise ValidationAppError("Invalid membership role.", field_errors={"role": "Choose analyst, reviewer, or release_admin."})
+        if not isinstance(set_owner_if_unowned, bool):
+            raise ValidationAppError(
+                "set_owner_if_unowned must be a strict JSON boolean.",
+                field_errors={"set_owner_if_unowned": "Boolean required."},
+            )
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
             c_row = conn.execute("SELECT owner_id FROM cases WHERE id = %s FOR UPDATE;", (str(case_id),)).fetchone()
             if c_row is None:
@@ -348,7 +416,7 @@ class AdminIdentityService:
             clauses.append("l.entity_id = %s")
             params.append(str(entity_id))
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(min(max(limit, 1), 500))
+        params.append(min(max(int(limit), 1), 200))
 
         with psycopg.connect(self.db_url, connect_timeout=5) as conn:
             rows = conn.execute(
@@ -370,7 +438,7 @@ class AdminIdentityService:
                 "action": str(r[3]),
                 "entity_type": str(r[4]),
                 "entity_id": str(r[5]) if r[5] else None,
-                "detail": dict(r[6] or {}),
+                "detail": project_audit_detail(str(r[3]), r[6]),
                 "created_at": r[7].isoformat(),
             }
             for r in rows
