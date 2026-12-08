@@ -20,18 +20,49 @@ function makeKpiCard(labelText, valueText, subText) {
   return card;
 }
 
-function renderClientDeliverable(pkt, runId, clientPreview, identity) {
+let renderSequence = 0;
+
+function disclosures() {
+  const fields = document.querySelectorAll("[data-disclosure]");
+  return fields.length ? Object.fromEntries([...fields].map(f => [f.dataset.disclosure, f.value.trim()])) : undefined;
+}
+
+function ready(preview, status) {
+  return preview?.integrity_ok === true && preview.status === status &&
+    preview.report.unresolved_disclosures.length === 0;
+}
+
+function renderClientDeliverable(pkt, runId, clientPreview, identity, error) {
   const box = document.getElementById("client-deliverable-box");
   if (!box) return;
-  if (!clientPreview) {
-    box.hidden = true;
-    return;
-  }
   const { edit, review, release } = document.body.dataset;
   const meta = document.getElementById("client-deliverable-meta");
   const actions = document.getElementById("client-deliverable-actions");
   const mdEl = document.getElementById("client-preview-md");
   actions.replaceChildren();
+  box.hidden = false;
+  if (!clientPreview) {
+    mdEl.replaceChildren();
+    meta.textContent = "Client approval is paused. " + error;
+    const retry = element("button", "Reload preview", "btn-secondary");
+    retry.onclick = () => location.reload();
+    actions.append(retry);
+    return;
+  }
+  const previous = ["changes_requested", "outdated"].includes(clientPreview.status) ? clientPreview.resolutions : {};
+  const issues = new Set([...clientPreview.report.unresolved_disclosures, ...Object.keys(previous || {})]);
+  for (const issue of issues) {
+    const label = element("label", issue + " · Explain the limitation and its effect for the client");
+    if (edit === "yes") {
+      const field = element("textarea");
+      field.dataset.disclosure = issue;
+      field.value = previous?.[issue] || "";
+      field.required = true;
+      field.maxLength = 500;
+      label.append(field);
+    }
+    actions.append(label);
+  }
   meta.textContent = [
     `v${clientPreview.client_version}`,
     clientPreview.renderer_version,
@@ -65,10 +96,10 @@ function renderClientDeliverable(pkt, runId, clientPreview, identity) {
     const cStatus = clientPreview.status;
     if (edit === "yes" && ["outdated", "unreviewed_legacy", "changes_requested", "draft"].includes(cStatus)) {
       const btn = element("button", "Submit client version");
-      btn.onclick = () => applyClientAction({ action: "submit" });
+      btn.onclick = () => applyClientAction({ action: "submit", disclosures: disclosures() });
       actions.append(btn);
     }
-    if (review === "yes" && cStatus === "submitted") {
+    if (review === "yes" && ready(clientPreview, "submitted")) {
       const label = element("label", "Client review comment (required for changes)");
       const comment = element("textarea");
       label.append(comment);
@@ -85,7 +116,7 @@ function renderClientDeliverable(pkt, runId, clientPreview, identity) {
       };
       actions.append(label, approve, revise);
     }
-    if (release === "yes" && cStatus === "reviewed") {
+    if (release === "yes" && ready(clientPreview, "reviewed")) {
       const btn = element("button", "Release client deliverable");
       const ack = element("input");
       if (pkt.audit_verdict === "warn") {
@@ -105,7 +136,7 @@ function renderClientDeliverable(pkt, runId, clientPreview, identity) {
     }
   } else if (release === "yes" && pkt.review_status === "released" && clientPreview.can_download) {
     const dl = element("a", "Download client report (.md)", "btn");
-    dl.href = `/api/runs/${runId}/client-report`;
+    dl.href = `/api/runs/${runId}/client-report?version=${clientPreview.client_version}`;
     dl.id = "btn-download-client-report";
     actions.append(dl);
   }
@@ -120,7 +151,8 @@ function decisions(pkt, runId, identity, clientPreview) {
   const { edit, review, release, user } = document.body.dataset;
   const acted = stage => events.some(e => e.actor_id === user && e.stage === stage);
   actions.replaceChildren();
-  heading.textContent = status === "released" ? "Released for client delivery" : "Review status";
+  heading.textContent = status === "released" && clientPreview?.can_download
+    ? "Released for client delivery" : "Review status";
   document.getElementById("decision-id").textContent = identity;
   document.getElementById("review-comment").textContent = pkt.review_comment || "";
   document.getElementById("review-history").replaceChildren(...events.map(e =>
@@ -156,15 +188,18 @@ function decisions(pkt, runId, identity, clientPreview) {
     }
   }
 
-  if (edit === "yes" && ["draft", "changes_requested"].includes(status)) {
-    heading.textContent = status === "draft" ? "Draft report" : "Changes requested";
+  const obsolete = ["outdated", "unreviewed_legacy"].includes(clientPreview?.status);
+  if (edit === "yes" && (["draft", "changes_requested"].includes(status) ||
+      (obsolete && ["submitted", "reviewed"].includes(status)))) {
+    heading.textContent = obsolete ? "Submit updated client version" : status === "draft" ? "Draft report" : "Changes requested";
     if (status === "changes_requested") {
       actions.append(element("p", "For revised financials, open Profile and start a new run."));
     }
     const submit = element("button", status === "draft" ? "Submit for review" : "Resubmit this version");
+    submit.disabled = !clientPreview;
     submit.onclick = () => {
       if (window.onbeforeunload) showError("decision-error", "Save or discard profile edits first.");
-      else apply("submit");
+      else apply("submit", { disclosures: disclosures() });
     };
     actions.append(submit);
   }
@@ -175,6 +210,7 @@ function decisions(pkt, runId, identity, clientPreview) {
     label.append(comment);
     const approve = element("button", "Mark reviewed");
     const revise = element("button", "Request changes", "btn-secondary");
+    approve.disabled = !ready(clientPreview, "submitted");
     approve.onclick = () => apply("review", { comment: comment.value.trim() });
     revise.onclick = () => {
       if (!comment.value.trim()) {
@@ -190,6 +226,7 @@ function decisions(pkt, runId, identity, clientPreview) {
   }
   if (release === "yes" && status === "reviewed" && !acted("submitted") && !acted("reviewed")) {
     heading.textContent = "Release for client delivery";
+    if (!ready(clientPreview, "reviewed")) return;
     if (!["warn","pass"].includes(pkt.audit_verdict)) {
       actions.append(element("p", "The audit verdict prevents release."));
       return;
@@ -215,14 +252,30 @@ function decisions(pkt, runId, identity, clientPreview) {
 }
 
 export async function renderReportCanvas(runId) {
+  const seq = ++renderSequence;
+  const card = document.getElementById("report-card");
+  card.hidden = true;
   const pkt = await apiFetch("/api/runs/" + runId + "/report");
   let clientPreview = null;
+  let previewError = "";
   try {
-    clientPreview = await apiFetch("/api/runs/" + runId + "/client-preview");
-  } catch {
-    clientPreview = null;
+    const preview = await apiFetch("/api/runs/" + runId + "/client-preview");
+    const bytes = new TextEncoder().encode(preview.content_md);
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    const hex = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
+    if (preview.run_id !== runId || preview.packet_digest !== pkt.digest ||
+        preview.client_version !== pkt.client_report?.client_version ||
+        preview.content_hash !== pkt.client_report?.content_hash ||
+        preview.review_status !== pkt.review_status || !Number.isSafeInteger(preview.client_version) ||
+        preview.client_version < 1 || !preview.content_md || !preview.integrity_ok ||
+        !Array.isArray(preview.report?.unresolved_disclosures) || preview.content_hash !== "sha256:" + hex) {
+      throw new Error("Client preview could not be verified for this version.");
+    }
+    clientPreview = preview;
+  } catch (err) {
+    previewError = err.message || "Client preview unavailable.";
   }
-  const card = document.getElementById("report-card");
+  if (seq !== renderSequence) return;
   const profile = pkt.company_profile || {};
   const name = profile.company_name || "Unnamed target";
   const version = document.body.dataset.version;
@@ -338,6 +391,6 @@ export async function renderReportCanvas(runId) {
 
   document.getElementById("export-title").textContent = "Internal exports only";
   decisions(pkt, runId, identity, clientPreview);
-  renderClientDeliverable(pkt, runId, clientPreview, identity);
+  renderClientDeliverable(pkt, runId, clientPreview, identity, previewError);
   card.hidden = false;
 }

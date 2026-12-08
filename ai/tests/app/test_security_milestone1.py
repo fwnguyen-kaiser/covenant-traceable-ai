@@ -272,9 +272,11 @@ def test_a2_signed_workflow_fails_closed_when_key_missing_or_wrong(monkeypatch):
         # 3. Restore original key: review, release, and legacy sign-off succeed once cleanly with identical digest
         monkeypatch.setattr(pg_repo, "resolve_packet_signing_key", lambda: orig_key)
         monkeypatch.setattr("covenant_ai.app.reviews.resolve_packet_signing_key", lambda: orig_key)
-        reviewed = reviews.review_decision(reviewer, UUID_or, digest=orig_digest, approved=True, comment="Verified key")
+        preview = reviews.get_client_report_preview(reviewer, UUID_or)
+        binding = {"client_version": preview["client_version"], "client_content_hash": preview["content_hash"]}
+        reviewed = reviews.review_decision(reviewer, UUID_or, **binding, digest=orig_digest, approved=True, comment="Verified key")
         assert reviewed["review_status"] == "reviewed"
-        released = reviews.release_report(releaser, UUID_or, digest=orig_digest)
+        released = reviews.release_report(releaser, UUID_or, digest=orig_digest, **binding)
         assert released["review_status"] == "released" and released["digest"] == orig_digest
 
         monkeypatch.setattr(pg_repo, "authorized_windows_reviewer", lambda: "S-1-5-21-M1-TEST")

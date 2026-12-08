@@ -1,11 +1,11 @@
 """Intake node, LLM extraction boundary, and clarify HITL checkpoint."""
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
 from covenant_ai.domain.industry import Industry
@@ -118,7 +118,7 @@ def make_intake_node(llm_client: LLMClient | None = None, *, allow_synthetic_ben
                     "trace_steps": _trace("intake", "clarify_needed", f"{len(prep.clarify_payload.get('questions') or [])} clarification item(s) requested"),
                 }
 
-            profile, schedule = create_company_profile_from_intake(json_answers)
+            profile, schedule = create_company_profile_from_intake(json_answers, trusted_server_metadata=True)
             ledger_updates.extend(
                 schedule.to_datapoints(
                     period=profile.ebitda_period,
@@ -130,7 +130,9 @@ def make_intake_node(llm_client: LLMClient | None = None, *, allow_synthetic_ben
             if raw_input and structured_retry and not intake_answers.get("ebitda_period"):
                 return request_structured_intake("Confirm the reporting period before continuing.")
             try:
-                profile, schedule = create_company_profile_from_intake(intake_answers)
+                profile, schedule = create_company_profile_from_intake(
+                    intake_answers, trusted_server_metadata=bool(state.get("intake_records")),
+                )
             except ValueError as exc:
                 missing = missing_required(intake_answers)
                 return {
@@ -192,8 +194,7 @@ def make_intake_node(llm_client: LLMClient | None = None, *, allow_synthetic_ben
                 dp.source_ref = evidence.evidence_quote
 
         inconsistencies = list(dict.fromkeys([*inconsistencies, *profile.inconsistencies]))
-        if profile.inference_provenance and not prov_json:
-            prov_json = {k: v.model_dump(mode="json") for k, v in profile.inference_provenance.items()}
+        prov_json = {k: v.model_dump(mode="json") for k, v in profile.inference_provenance.items()}
 
         proposed_industry = state.get("industry_enum") or profile.industry or default_ind
 
@@ -244,7 +245,7 @@ def route_intake(state: ValuationState) -> str:
     return "confirm_industry"
 
 
-def intake_clarify_node(state: ValuationState) -> dict[str, Any]:
+def intake_clarify_node(state: ValuationState, config: RunnableConfig = None) -> dict[str, Any]:
     """Pure deterministic interrupt node collecting missing/clarified details before intake re-runs."""
     payload: dict[str, Any] = dict(state.get("clarify_payload") or {"action": "intake_clarify", "questions": []})
     while True:
@@ -254,51 +255,42 @@ def intake_clarify_node(state: ValuationState) -> dict[str, Any]:
         locked_prev = dict(state.get("locked_intake_fields") or {})
         clarify_count = int(state.get("intake_clarify_count") or 0) + 1
 
-        if payload.get("structured") and isinstance(res, str):
-            try:
-                res = json.loads(res, parse_float=Decimal)
-            except ValueError:
-                pass  # Invalid text returns the same editable prompt below.
-        if payload.get("structured") and not isinstance(res, dict):
-            payload = {**payload, "error": "Supply corrected fields as a JSON object."}
-            continue
-        if isinstance(res, dict):
-            msg = str(res.get("text") or res.get("answer") or res.get("message") or "").strip()
-            has_structured = False
-            for k, v in res.items():
-                if k not in {"text", "answer", "message"} and v not in (None, ""):
-                    answers_prev[k] = v
-                    locked_prev[k] = v
-                    has_structured = True
-            if msg or has_structured:
-                turns_next = _coerce_intake_turns(state)
-                if msg:
-                    next_idx = max((int(t.get("turn_index", 0)) for t in turns_next), default=-1) + 1
-                    turns_next.append({"turn_index": next_idx, "source": "clarification", "text": msg})
-                return {
-                    "raw_input": raw_prev,
-                    "intake_turns": turns_next,
-                    "intake_answers": answers_prev,
-                    "locked_intake_fields": locked_prev,
-                    "clarify_needed": False,
-                    "intake_clarify_count": clarify_count,
-                    "trace_steps": _trace("intake_clarify", "ok", f"Received clarification turn #{clarify_count}"),
-                }
-        elif isinstance(res, str) and res.strip():
-            turns_next = _coerce_intake_turns(state)
-            next_idx = max((int(t.get("turn_index", 0)) for t in turns_next), default=-1) + 1
-            turns_next.append({"turn_index": next_idx, "source": "clarification", "text": res.strip()})
-            return {
-                "raw_input": raw_prev,
-                "intake_turns": turns_next,
-                "intake_answers": answers_prev,
-                "locked_intake_fields": locked_prev,
-                "clarify_needed": False,
-                "intake_clarify_count": clarify_count,
-                "trace_steps": _trace("intake_clarify", "ok", f"Received clarification turn #{clarify_count}"),
-            }
+        from covenant_ai.app.cases import validate_clarification, validate_web_intake_payload
+        from covenant_ai.app.errors import ValidationAppError
 
-        payload = {
-            **payload,
-            "error": "Please provide the requested financial or business clarification details.",
+        try:
+            msg, updates = validate_clarification(payload, res)
+            merged = validate_web_intake_payload(updates, base_answers=answers_prev)
+        except ValidationAppError as exc:
+            payload = {**payload, "error": str(exc), "field_errors": exc.field_errors}
+            continue
+        if (state.get("intake_clarify_count") and not state.get("intake_turns")
+                and "\nUser clarification:" in raw_prev):
+            # Pre-record checkpoints cannot prove where the owner replied.
+            return {
+                "intake_answers": {}, "locked_intake_fields": {}, "intake_provenance": {},
+                "intake_turns": _coerce_intake_turns(state), "clarify_needed": False,
+                "clarify_payload": {"structured": True},
+                "inconsistencies": ["Legacy intake turn boundaries could not be verified."],
+            }
+        locked_prev.update(updates)
+        turns = _coerce_intake_turns(state)
+        records = list(state.get("intake_records") or [])
+        context = (config or {}).get("configurable", {})
+        origin = {"turn_index": clarify_count, "actor": context.get("reply_actor", "local"),
+                  "thread_id": context.get("thread_id"), "source": "clarification"}
+        if msg:
+            turns.append({**origin, "text": msg})
+        if updates:
+            records.append({**origin, "fields": updates})
+        return {
+            "raw_input": raw_prev,
+            "intake_turns": turns,
+            "intake_records": records,
+            "intake_answers": merged,
+            "intake_provenance": dict(merged.get("inference_provenance") or {}),
+            "locked_intake_fields": locked_prev,
+            "clarify_needed": False,
+            "intake_clarify_count": clarify_count,
+            "trace_steps": _trace("intake_clarify", "ok", f"Received clarification turn #{clarify_count}"),
         }

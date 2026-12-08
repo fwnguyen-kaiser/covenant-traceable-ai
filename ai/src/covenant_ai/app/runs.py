@@ -285,6 +285,18 @@ class ValuationRunnerService:
                 "Free-text intake needs a local extraction client. Use structured intake inputs."
             )
 
+        from covenant_ai.app.cases import CaseService, validate_web_intake_payload
+
+        if profile_id is not None:
+            if case_id is None or intake_answers is None:
+                raise ValidationAppError("A saved profile requires the matching case and answers.")
+            saved = CaseService(self.repo).get_profile_version(case_id, profile_id=profile_id)
+            if (intake_answers != saved.intake_answers
+                    and validate_web_intake_payload(intake_answers) != saved.intake_answers):
+                raise ValidationAppError("Reload the saved profile or supply a separate override.")
+            intake_answers = saved.intake_answers
+        elif intake_answers is not None:
+            intake_answers = validate_web_intake_payload(intake_answers)
         resolved_tid = thread_id or f"run-{uuid4().hex}"
         config = {"configurable": {"thread_id": resolved_tid}}
 
@@ -304,6 +316,12 @@ class ValuationRunnerService:
                 {"raw_input": raw_input} if raw_input else {"intake_answers": dict(intake_answers or {})}
             )
             init_state.update(integrity_version=2, explain_mode=mode)
+            origin = {"thread_id": resolved_tid, "actor": str(actor_id or "local"),
+                      "profile_id": str(profile_id) if profile_id else None, "turn_index": 0}
+            if raw_input:
+                init_state["intake_turns"] = [{**origin, "source": "initial_raw", "text": raw_input}]
+            else:
+                init_state["intake_records"] = [{**origin, "fields": dict(intake_answers or {})}]
             try:
                 state = app.invoke(init_state, config=config)
                 return self._sync_and_maybe_finalize(
@@ -501,6 +519,7 @@ class ValuationRunnerService:
                     )
                 raise ValueError(f"Thread {thread_id!r} is not waiting on an HITL prompt.")
 
+            config["configurable"]["reply_actor"] = str(actor_id or "local")
             state = app.invoke(Command(resume=decision), config=config)
             return self._sync_and_maybe_finalize(
                 app, config, thread_id, state, case_id=case_id, actor_id=actor_id

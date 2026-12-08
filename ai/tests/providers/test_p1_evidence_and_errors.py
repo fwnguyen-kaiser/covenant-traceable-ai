@@ -6,7 +6,6 @@ import urllib.error
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
 
 import psycopg
 import pytest
@@ -349,13 +348,12 @@ def test_p1_network_timeout_retryable_and_programming_errors_not_swallowed(tmp_p
         json.dumps({"industries": {"application_software": [{"ticker": "ADBE", "verified": True, "exchange": "Nasdaq"}]}}),
         encoding="utf-8",
     )
-    p = EdgarMarketDataProvider(cache_dir=tmp_path, snapshot_prices={}, catalog_path=cat)
 
     def _timeout(*_a, **_kw):
         raise TimeoutError("SEC CDN timed out")
 
-    with patch("urllib.request.urlopen", side_effect=_timeout):
-        res, pts = fetch_peer_financials(p, ["ADBE"], "FY")
+    p = EdgarMarketDataProvider(cache_dir=tmp_path, snapshot_prices={}, catalog_path=cat, transport=_timeout)
+    res, pts = fetch_peer_financials(p, ["ADBE"], "FY")
     assert not res.ok and not pts
     assert res.error is not None and res.error.retryable is True
     assert res.data is not None

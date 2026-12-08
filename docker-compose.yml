@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     container_name: covenant-postgres
     restart: always
     environment:
@@ -20,7 +20,7 @@ services:
 
   redis:
     profiles: ["post-mvp"]
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: covenant-redis
     restart: always
     environment:
@@ -43,7 +43,7 @@ services:
   # Optional local-only database visual management web UI (opt-in via: --profile debug-db)
   adminer:
     profiles: ["debug-db"]
-    image: adminer:latest
+    image: adminer@sha256:037125c2bc4836b4917d4fd08a16f817eac2848778c4e9aab87a8340aef08dfd
     container_name: covenant-adminer
     restart: always
     ports:

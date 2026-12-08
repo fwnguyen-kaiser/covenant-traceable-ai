@@ -1,6 +1,6 @@
 # Product & Valuation Methodology Overview
 
-> Deterministic indicative **EV/EBITDA** and **EV/Sales** trading-comps workbench for US private middle-market businesses, paired with HITL workflow approvals and immutable SHA-256 review packets.
+> Deterministic indicative **EV/EBITDA** and **EV/Sales** trading-comps workbench for US private middle-market businesses, paired with HITL workflow approvals and frozen review packets identified by SHA-256.
 
 [Architecture](./architecture.md) | [Reference](./reference.md) | [Ops](./ops.md) | [Eval & QA](./eval.md) | [Integrity Spec](./financial-data-integrity.md)
 
@@ -11,7 +11,7 @@
 | **Analyst** | Creates deal cases, versions target financial profiles, resolves HITL checkpoints, submits draft packets (`submitted`) |
 | **Reviewer** | Inspects frozen snapshots, peer sources, and audit flags; approves (`reviewed`) or requests revisions (`changes_requested`) |
 | **Release Admin** | Assigned `release_admin` holding explicit `report.release` permission; authorizes exportable final release (`released`) |
-| **User Admin** | Provisions users, toggles account status, assigns case memberships, inspects immutable `audit_logs` |
+| **User Admin** | Provisions users, toggles account status, assigns case memberships, inspects governance decisions in `audit_logs` |
 
 Legacy local terminal runs (`management_mode = 'legacy_cli'`) remain isolated from `web_managed` cases and sign off locally via Windows SID enrollment (`ai/.covenant-reviewer`).
 
@@ -29,7 +29,7 @@ Legacy local terminal runs (`management_mode = 'legacy_cli'`) remain isolated fr
 3. **Peer Screening (`peer_candidates` -> `peer_rank`):** Multi-factor Rosenbaum & Pearl screening (`covenant_ai.domain.screening`) ranks verified public comps by business fit, size distance (`log_revenue`), EBITDA margin similarity, and leverage (`net_debt_to_ebitda`).
 4. **HITL Checkpoint 2 (`peer_review`):** Analyst approves the candidate cohort (`MIN_PEERS = 3`, recommended `>= 5`) or supplies custom EDGAR tickers with written rationale for out-of-pool selections.
 5. **Deterministic Valuation & Self-Audit:** Python (`Decimal` only) builds GAAP peer EBITDA, EV bridges, quartile bands, Tukey outlier flags, sensitivity, and deterministic takeaways; an optional local narrative layer adds verified commentary before `self_audit` signs off (`pass` / `warn` / `fail`).
-6. **Packet Freeze & Governance:** Completed outputs freeze into `analysis_runs.review_packet` with canonical `SHA-256` digest (plus optional external HMAC-SHA256 signing and hash-chained `report_review_events`) and UUID5 snapshot copies (`run_id` scoped) for strict 3-role maker-checker (`creator/submitter != reviewer != release_admin`) `Submitted -> Reviewed -> Released` approval and Markdown/JSON/XLSX export.
+6. **Review and delivery.** Completion freezes the internal review packet. Authorized case readers can export it as Markdown, JSON or XLSX. For client delivery the analyst submits a separate, versioned Markdown document. An assigned reviewer checks the preview. An eligible release admin confirms the same packet digest, document version and content hash. The download returns the approved revision.
 
 ## Supported Industries (`domain/industry.py`)
 

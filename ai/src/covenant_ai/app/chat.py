@@ -9,7 +9,7 @@ from uuid import UUID
 import psycopg
 
 from covenant_ai.app.authz import ActorContext, AuthorizationService
-from covenant_ai.app.cases import CaseService, validate_web_intake_payload
+from covenant_ai.app.cases import CaseService, validate_clarification, validate_web_intake_payload
 from covenant_ai.app.errors import (
     ConflictAppError,
     RateLimitAppError,
@@ -653,6 +653,8 @@ class AgentChatService:
                     raise ConflictAppError(
                         f"Stale or mismatched prompt_id {prompt_id!r}; expected {rec.pending_prompt.prompt_id!r}."
                     )
+                if rec.pending_prompt.action == "intake_clarify":
+                    validate_clarification(rec.pending_prompt.payload, answer)
                 used_prompt_id = prompt_id
                 if conn.execute(
                     "SELECT 1 FROM run_commands WHERE run_id=%s AND prompt_id=%s AND status='pending'",

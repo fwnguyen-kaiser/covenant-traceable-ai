@@ -89,6 +89,7 @@ class ValuationState(TypedDict):
 
     # LLM Intake, Provenance, Narrative & Self-Audit (all JSON-safe)
     raw_input: NotRequired[str]
+    intake_records: NotRequired[list[dict[str, Any]]]
     intake_turns: NotRequired[list[dict[str, Any]]]
     locked_intake_fields: NotRequired[dict[str, Any]]
     explain_mode: NotRequired[str]

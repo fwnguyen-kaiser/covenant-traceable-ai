@@ -180,7 +180,7 @@ def _merge_with_inherited_revalidation(
     prov = dict(merged.get("inference_provenance") or {}) if isinstance(merged.get("inference_provenance"), dict) else {}
     incs = list(merged.get("inconsistencies") or []) if isinstance(merged.get("inconsistencies"), list) else []
 
-    for field_name in PROVENANCE_TRACKED_FIELDS:
+    for field_name in PROVENANCE_TRACKED_FIELDS | set(prov):
         if field_name in clean_updates and clean_updates[field_name] != base_answers.get(field_name):
             prov.pop(field_name, None)
             incs = [inc for inc in incs if f"'{field_name}'" not in str(inc)]
@@ -189,6 +189,10 @@ def _merge_with_inherited_revalidation(
         k in clean_updates and clean_updates[k] != base_answers.get(k)
         for k in ("ebitda", "reported_ebitda")
     )
+    if ebitda_changed:
+        for name in ("ebitda", "reported_ebitda"):
+            prov.pop(name, None)
+        merged.pop("reported_ebitda", None)
     scalar_adj_changed = any(
         k in clean_updates and clean_updates[k] != base_answers.get(k)
         for k in ADJUSTMENT_SCALAR_FIELDS
@@ -228,6 +232,32 @@ def _merge_with_inherited_revalidation(
     else:
         merged.pop("inconsistencies", None)
     return merged
+
+
+def validate_clarification(prompt: dict, answer: Any) -> tuple[str, dict]:
+    """Validate a public reply before persisting it or changing a checkpoint."""
+    if prompt.get("structured") and isinstance(answer, str):
+        import json
+        from decimal import Decimal
+
+        try:
+            answer = json.loads(answer, parse_float=Decimal)
+        except ValueError as exc:
+            raise ValidationAppError("Supply corrected fields as a JSON object.") from exc
+    if isinstance(answer, str) and not prompt.get("structured"):
+        answer = {"text": answer}
+    if not isinstance(answer, dict):
+        raise ValidationAppError("Supply corrected fields as a JSON object.")
+    updates = dict(answer)
+    messages = [updates.pop(k) for k in ("text", "answer", "message") if k in updates]
+    if messages and (prompt.get("structured") or len(messages) != 1
+                     or not isinstance(messages[0], str) or len(messages[0]) > MAX_DESCRIPTION_LEN):
+        raise ValidationAppError("Invalid clarification text.")
+    msg = messages[0].strip() if messages else ""
+    clean = validate_web_intake_payload(updates)
+    if not clean and not msg:
+        raise ValidationAppError("Provide the requested clarification.")
+    return msg, clean
 
 
 def validate_web_intake_payload(
@@ -390,6 +420,11 @@ def validate_web_intake_payload(
 
     if field_errors:
         raise ValidationAppError("Invalid intake values.", field_errors=field_errors)
+    if "reported_ebitda" in clean_updates:
+        reported = clean_updates.pop("reported_ebitda")
+        if "ebitda" in clean_updates and reported != clean_updates["ebitda"]:
+            raise ValidationAppError("Conflicting reported EBITDA inputs.")
+        clean_updates["ebitda"] = reported
     if base_answers:
         return _merge_with_inherited_revalidation(base_answers, clean_updates)
     return clean_updates
@@ -873,7 +908,7 @@ def _row_to_profile_record(row: tuple[Any, ...]) -> ProfileVersionRecord:
     extra = dict(row[10] or {})
     answers = dict(extra.get("intake_answers") or {})
     if not missing_required(answers):
-        profile, _ = create_company_profile_from_intake(answers)
+        profile, _ = create_company_profile_from_intake(answers, trusted_server_metadata=True)
     else:
         sched_raw = answers.get("adjustment_schedule") or extra.get("adjustment_schedule")
         schedule = EbitdaAdjustmentSchedule.model_validate(sched_raw) if sched_raw else None

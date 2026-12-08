@@ -27,11 +27,11 @@ flowchart TB
 
 | Decision | Rationale |
 | :--- | :--- |
-| **Shared `covenant_ai.app` Layer** | Terminal CLI and Django endpoints share `CaseService`, `ValuationRunnerService`, `ChatService`, `ReviewService`, `AdminIdentityService`, `exports.py`, and `authz.py` behind PostgreSQL advisory locks (`thread_lock`). |
+| **Shared `covenant_ai.app` Layer** | The CLI and Django call shared case and run services. Web commands use `AgentChatService` and case-scoped authorization. Web-managed and legacy CLI releases have distinct approval paths. |
 | **Migration Ownership Split** | `db/init.sql` + idempotent `db_schema.ensure_domain_schema()` own domain/audit tables; Django migrations manage only `auth_*`, `django_*`, sessions, and the custom `deals.release` permission. |
 | **1:1 User Linking (`django_user_id`)** | Django `auth_user` links cleanly to `public.users(id UUID)` without breaking legacy `owner_id` / `actor_id` foreign keys; unverified legacy users remain blocked until explicit activation. |
-| **Two Persistence Planes** | **LangGraph checkpoints** (`PostgresSaver` + `COVENANT_MSGPACK_ALLOWLIST`) track execution resumption; **frozen `review_packet` JSONB** (`SHA-256` + optional external `COVENANT_PACKET_SIGNING_KEY` HMAC-SHA256) + hash-chained **`report_review_events`** + **`run_commands`** preserve immutable snapshot provenance (`origin_id`). Note: plain SHA-256 without an external signing key cannot detect tampering by a privileged DB writer. |
-| **Local-First LLM Guard (`FIN-01`)** | `build_default_llm_client()` always returns `None`, keeping default execution offline. `require_local_client()` enforces `local_only=True` (`LocalShowcaseLLMClient` / `FakeLLMClient`) and rejects remote clients such as `GeminiClient` (`local_only=False`) so confidential M&A deal inputs are never transmitted externally by default. |
+| **Two Persistence Planes** | **LangGraph checkpoints** (`PostgresSaver` + `COVENANT_MSGPACK_ALLOWLIST`) track execution resumption; **frozen `review_packet` JSONB** (`SHA-256` + optional external `COVENANT_PACKET_SIGNING_KEY` HMAC-SHA256) + hash-chained **`report_review_events`** + **`run_commands`** record snapshot lineage and decision history. Checking a digest detects a content mismatch. Authenticating it against a privileged database writer requires a separately protected signing key. |
+| **Local-First LLM Guard (`FIN-01`)** | `build_default_llm_client()` always returns `None`, keeping default execution offline. `require_local_client()` checks specific in-process implementations and their wrappers. Private workflow execution suppresses inherited external tracing. Remote evaluation has a separate synthetic-fixture gate. Public market-data collection may use SEC and price services. |
 | **Same-origin case workspace** | Django renders the case, run and available actions. ES modules handle the pending question and frozen report using the same services as the API. The URL identifies the run across refresh and browser history. |
 
 ## LangGraph Workflow (`graph/workflow.py`)
@@ -46,7 +46,7 @@ flowchart TD
   intake -->|"valid profile"| confirm["confirm_industry (HITL)"]
   confirm --> pc["peer_candidates (nodes/peers.py)"]
   pc -->|">= min pool"| pr["peer_rank (R&P scorer)"]
-  pc -->|"empty"| insuf["insufficient_peers"]
+  pc -->|"below minimum or flagged insufficient"| insuf["insufficient_peers"]
   pr --> preview["peer_review (HITL)"]
   preview --> fetch["fetch_data (EDGAR/PG)"]
   fetch --> compute["compute (bridge.py)"]
@@ -61,27 +61,11 @@ flowchart TD
   insuf --> E
 ```
 
-## Restructured Module Map
+## From case creation to client bytes
 
-### `ai/src/covenant_ai/`
+The [web workspace](../web/README.md) resolves the session actor. [Application services](../ai/src/covenant_ai/app/README.md) create the case, version the profile and start a run on that version. The [graph](../ai/src/covenant_ai/graph/README.md) can pause on a question and resume its thread. The [providers](../ai/src/covenant_ai/providers/README.md) supply evidence. The repository freezes run-scoped datapoints and an internal packet at completion. Submission creates or binds a client revision. Review and release decisions name both the packet and the document. Download verifies the stored Markdown against the approval.
 
-| Package | Modules & Responsibility |
-| :--- | :--- |
-| **`domain/`** | `models.py`, `amounts.py`, `bridge.py` (GAAP EBIT/EBITDA + filing date), `business_profile.py`, `evidence.py`, `industry.py`, `intake.py`, `intake_questions.py`, `metrics.py`, `screening.py`, `selector.py`, `valuation.py` (Tukey outliers, sensitivity, comparability, extensible bridge), `errors.py`. |
-| **`graph/`** | `workflow.py`, `state.py`, `checkpointer.py`, `nodes/__init__.py`, `nodes/intake.py`, `nodes/peers.py`, `nodes/valuation.py`, `nodes/report_format.py`, `nodes/explain.py`. |
-| **`llm/`** | `client.py` (`LLMConfig`, `LLMWorkload`, `LLMInterceptor`, error taxonomy), `gemini.py`, `local_demo.py`, `fake.py`, `fact_pack.py`, `schemas.py`, `intake_agent.py`, `narrative_agent.py`, `audit_agent.py`, and `prompts/{shared,intake,explain,audit}.py`. |
-| **`providers/`** | `edgar_client.py` (HTTP + `.edgar_cache` + rate limits), `xbrl_reader.py`, `price_store.py`, `datapoint_builder.py`, `edgar.py` (`EdgarMarketDataProvider`), `edgar_manifest.py` (`collect`/`offline`/`replay`), `edgar_tags.py`, `edgar_errors.py`, `market_calendar.py`, `postgres.py`, `postgres_repo.py`, `db_schema.py`, `reviewer.py`, `fake.py`. |
-| **`app/`** | `authz.py`, `cases.py`, `runs.py`, `chat.py` (trace steps + idempotent prompt handling), `reviews.py`, `exports.py` (`md`/`json`/`xlsx`), `admin.py`, `errors.py`. |
-| **`eval/` & `scripts/`** | `eval/probe_runner.py`, `eval/report.py`, `eval/cases/*.json`; scripts `seed_db.py`, `compare_edgar_methods.py`, `discover_peers.py`, `verify_peer_pool.py`, `curate_peers.py`. |
-
-### `web/deals/`
-
-| Layer | Files |
-| :--- | :--- |
-| **Views & Auth** | `ui_views.py` (Django SSR pages), `api_views.py` (REST handlers), `auth_service.py` (RBAC actor resolution + activation), `management/commands/seed_demo.py`. |
-| **Templates** | `templates/deals/{base,login,case_list,case_detail,review_queue,admin_console}.html`. |
-| **Workspace styles** | `static/deals/styles/{tokens,layout,components}.css` + `static/deals/app.css`. |
-| **Vanilla ES Modules** | `static/deals/app.js` + `static/deals/modules/{api,theme,markdown,charts,chat-studio,report-canvas}.js`. |
+The [ERD](covenant-erd.mmd) covers the domain records involved in this path. Django owns session and authentication tables. The checkpointer manages its own execution tables. The Django permission codename is `deals.release`. The domain service checks the account capability `report.release` together with the case assignment.
 
 ### Workspace design conventions
 

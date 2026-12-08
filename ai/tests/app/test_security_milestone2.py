@@ -28,7 +28,7 @@ from covenant_ai.domain.models import CompanyProfile, FinancialDatapoint, PeerFi
 from covenant_ai.domain.valuation import indicative_valuation
 from covenant_ai.eval.live_probe import _SyntheticEvalGeminiWrapper
 from covenant_ai.graph.nodes.explain import _build_safe_fallback_narrative
-from covenant_ai.graph.workflow import create_synthetic_eval_graph, create_valuation_graph
+from covenant_ai.graph.workflow import create_valuation_graph
 from covenant_ai.llm.fact_pack import build_fact_pack_from_domain
 from covenant_ai.llm.fake import FakeLLMClient
 from covenant_ai.llm.gemini import GeminiClient
@@ -199,11 +199,15 @@ def test_b2_b3_b4_privacy_gate_tracing_suppression_turns_and_fallback_audit(monk
     with pytest.raises(ValueError, match="local processing"):
         ValuationRunnerService(db_url=_test_db_url(), llm_client=synth)
 
-    # Synthetic eval graph works ONLY via explicit create_synthetic_eval_graph entry point
-    eval_graph = create_synthetic_eval_graph(dummy_provider, llm_client=synth)
-    assert eval_graph is not None
+    from covenant_ai.eval.probe_runner import load_eval_cases, run_eval_case
+    altered = load_eval_cases()[0].model_copy(update={"raw_input": "Private input"})
+    with pytest.raises(ValueError, match="approved synthetic"):
+        run_eval_case(altered, llm_client=synth, allow_synthetic_remote=True)
+    impostor = type("PrivateClient", (), {"local_only": True})()
+    with pytest.raises(ValueError, match="local processing"):
+        create_valuation_graph(dummy_provider, llm_client=impostor)
 
-    # B3: External tracing callback & env vars stripped during CaseGraph.invoke
+    # Ambient tracing and explicit callbacks must not receive private graph input.
     spy = _RecordingCallback()
     monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
@@ -281,6 +285,76 @@ def test_b2_b3_b4_privacy_gate_tracing_suppression_turns_and_fallback_audit(monk
     assert "Executive Summary" in fallback
 
 
+def test_private_context_survives_overlapping_runs(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from langsmith import tracing_context
+    from langsmith.utils import tracing_is_enabled
+    from covenant_ai.llm.client import suppress_external_tracing
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    barrier = Barrier(2, timeout=10)
+
+    def check():
+        with tracing_context(enabled=True):
+            with suppress_external_tracing():
+                barrier.wait()
+                assert tracing_is_enabled() is False
+                assert os.environ["LANGSMITH_TRACING"] == "true"
+            assert tracing_is_enabled() is True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(check) for _ in range(2)]
+        for task in tasks:
+            task.result()
+
+
+def test_client_projects_public_evidence_and_holds_unknown_findings():
+    packet = _sample_packet()
+    packet.pop("method_version")
+    ticker = next(iter(packet["valuation"]["multiples_used"]))
+    packet["failed_peers"]["EXCO"] = "PRIVATE EXCLUSION"
+    packet["sources"].insert(0, {
+        "source_type": "market_data", "peer_ticker": ticker, "source_ref": "PRIVATE SOURCE",
+    })
+    packet["valuation"]["peer_flags"] = {ticker: {"new_flag": "PRIVATE FLAG"}}
+    packet["adjustment_schedule"]["line_items"][0]["description"] = "PRIVATE ADJUSTMENT"
+    report, md, _ = render_client_report_artifact(packet)
+    assert "PRIVATE" not in md
+    assert report.method_version == "Unrecorded"
+    assert report.unresolved_disclosures
+    with pytest.raises(ValueError, match="disclosures"):
+        render_client_report_artifact(packet, {report.unresolved_disclosures[0]: None})
+
+
+def test_public_sources_follow_selected_frozen_ids_only():
+    packet = _sample_packet()
+    ticker = next(iter(packet["valuation"]["multiples_used"]))
+    packet["lineage"] = {"ev_mid": {"peer_snapshot_ids": {ticker: ["income", "price"]}}}
+    income = {"snapshot_id": "income", "peer_ticker": ticker, "metric": "income_continuing_ops",
+              "period_end": "2024-12-31", "source_type": "sec_filing",
+              "source_ref": "SEC 10-K accn:0001234567-25-000009 filed:2025-02-22 PRIVATE_NOTE"}
+    packet["sources"] = [
+        income, {"snapshot_id": "price", "peer_ticker": ticker, "metric": "market_cap",
+                 "source_type": "market_data", "period_end": "2025-02-18",
+                 "source_ref": f"Yahoo Finance chart API daily close; ticker={ticker}; date=2025-02-18; PRIVATE"},
+        {**income, "snapshot_id": "ignored", "period_end": "2030-01-01"},
+    ]
+    report, md, _ = render_client_report_artifact(packet)
+    row = next(p for p in report.peers if p.ticker == ticker)
+    assert (row.period_end, row.filing_date, row.market_cap_date) == ("2024-12-31", "2025-02-22", "2025-02-18")
+    assert "SEC accession 0001234567-25-000009" in md and "Yahoo Finance daily close" in md
+    assert "PRIVATE" not in md and "2030-01-01" not in md
+
+
+def test_clarification_rejects_server_evidence(monkeypatch):
+    from covenant_ai.graph.nodes import intake
+    replies = iter([{"inference_provenance": {}}, {"cash": "0"}])
+    monkeypatch.setattr(intake, "interrupt", lambda _: next(replies))
+    update = intake.intake_clarify_node({"clarify_payload": {"structured": True}})
+    assert update["locked_intake_fields"] == {"cash": "0"}
+
+
 def test_f_client_deliverable_precision_ev_only_and_zero_leakage():
     pkt_ev_only = _sample_packet(total_debt=None, cash=Decimal("0"))
     report, md, h1 = render_client_report_artifact(pkt_ev_only)
@@ -323,7 +397,8 @@ def test_f_client_deliverable_precision_ev_only_and_zero_leakage():
     assert "Implied Equity Value (Post-Bridge)" in md_zero
 
 
-def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
+@pytest.mark.parametrize("unsigned_origin", [False, True])
+def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch, unsigned_origin):
     db_url = _test_db_url()
     repo = PostgresCaseRepository(db_url=db_url)
     admin_svc = AdminIdentityService(db_url)
@@ -334,7 +409,8 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
     tag = uuid4().hex[:8]
     created_cases: list[str] = []
     created_users: list[str] = []
-    monkeypatch.setenv("COVENANT_PACKET_SIGNING_KEY", f"m2-key-{tag}")
+    key = f"m2-key-{tag}"
+    monkeypatch.setenv("COVENANT_PACKET_SIGNING_KEY", "changeme" if unsigned_origin else key)
 
     try:
         base_dj = int(uuid4().int % 900_000_000) + 100_000_000
@@ -413,8 +489,27 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
         admin_svc.assign_case_member(case_id=case_rec.case_id, user_id=dave.user_id, role="release_admin", actor_id=adm.user_id)
 
         # S04: Start run, simulate dropped agent prompt message so snapshot is ahead of chat_messages
+        with pytest.raises(ValidationAppError):
+            chat_svc.runner.start_run(
+                case_id=case_rec.case_id, profile_id=case_rec.latest_profile.profile_id,
+                intake_answers={"inference_provenance": {}}, actor_id=alice.user_id,
+            )
         started = chat_svc.start_run_for_case(alice, case_rec.case_id)
         run_id = UUID(started["run_id"])
+        from covenant_ai.app.runs import PendingPrompt, RunStepResult
+
+        with monkeypatch.context() as guard:
+            prompt = PendingPrompt("test-clarify", "intake_clarify", {"structured": True}, ())
+            pending = RunStepResult("test", case_rec.case_id, run_id, "running", False, {}, prompt)
+            guard.setattr(chat_svc.runner, "inspect_or_recover_run", lambda *a, **kw: pending)
+            with pytest.raises(ValidationAppError):
+                chat_svc.submit_turn(alice, run_id, client_message_id="forged", prompt_id=prompt.prompt_id,
+                                     answer={"cash": "0", "inference_provenance": {}})
+        with psycopg.connect(db_url) as conn:
+            assert not conn.execute("SELECT 1 FROM run_commands WHERE run_id=%s", (run_id,)).fetchone()
+        assert chat_svc.get_run_chat_state(carol, run_id)["pending_action"] is not None
+        with pytest.raises(ForbiddenActionError):
+            review_svc.download_client_report(adm, run_id, client_version=1)
         with psycopg.connect(db_url) as conn:
             conn.execute("DELETE FROM chat_messages WHERE run_id = %s;", (str(run_id),))
             conn.commit()
@@ -458,9 +553,27 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
         # Submit -> review (with secret comment) -> S05 checks -> release
         pkt_sub = review_svc.submit_for_review(alice, run_id)
         digest = pkt_sub["digest"]
+        origin = pkt_sub["intake_evidence"][0]
+        assert (origin["run_id"], origin["actor"], origin["turn_index"]) == (str(run_id), str(alice.user_id), 0)
+        assert origin["submitted_fields"]["cash"] == compute_packet_digest({"value": "0"})
+        assert "PRIVATE_QUOTE_M2" not in json.dumps(origin)
         preview = review_svc.get_client_report_preview(carol, run_id)
+        if unsigned_origin:
+            monkeypatch.setenv("COVENANT_PACKET_SIGNING_KEY", key)
+            assert review_svc.get_client_report_preview(carol, run_id)["status"] == "outdated"
+        else:
+            # An incompatible pending renderer requires a fresh submission too.
+            with psycopg.connect(db_url) as conn:
+                conn.execute("UPDATE client_report_versions SET renderer_version='client-md-v1' WHERE run_id=%s",
+                             (run_id,))
+        old_version = preview["client_version"]
+        review_svc.submit_for_review(alice, run_id, expected_digest=digest)
+        preview = review_svc.get_client_report_preview(carol, run_id)
+        assert preview["client_version"] == old_version + 1
         assert preview["can_download"] is False
         assert "PRIVATE_QUOTE_M2" not in preview["content_md"]
+        with pytest.raises(ValidationAppError):
+            review_svc.review_decision(carol, run_id, digest=digest, approved=True)
 
         secret_comment = "TOP_SECRET_REVIEWER_NOTE_DO_NOT_EXPOSURE"
         review_svc.review_decision(
@@ -472,6 +585,13 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
             client_version=preview["client_version"],
             client_content_hash=preview["content_hash"],
         )
+        review_svc.review_decision(
+            carol, run_id, digest=digest, approved=True, comment=secret_comment,
+            client_version=preview["client_version"], client_content_hash=preview["content_hash"],
+        )
+        with psycopg.connect(db_url) as conn:
+            assert conn.execute("""SELECT COUNT(*) FROM report_review_events
+                                  WHERE run_id=%s AND stage='reviewed'""", (run_id,)).fetchone()[0] == 1
         # S05: global audit logs mask comments AND allowlist projects even historical unsafe rows
         projected_legacy = project_audit_detail("report_reviewed", {"digest": "x", "comment": "LEGACY_SECRET", "company_name": "SecretCo"})
         assert "comment" not in projected_legacy and "company_name" not in projected_legacy
@@ -482,6 +602,29 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
         admin_svc.set_release_permission(target_user_id=dave.user_id, can_release=False, actor_id=adm.user_id)
         with pytest.raises(ForbiddenActionError):
             review_svc.release_report(dave, run_id, digest=digest, acknowledge_warnings=True)
+        admin_svc.set_release_permission(target_user_id=dave.user_id, can_release=True, actor_id=adm.user_id)
+
+        # Hold a revocation uncommitted while a concurrent release waits for the account lock.
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(db_url) as conn:
+            conn.execute("UPDATE users SET can_release_report=false WHERE id=%s", (dave.user_id,))
+            future = pool.submit(
+                review_svc.release_report, dave, run_id, digest=digest, acknowledge_warnings=True,
+                client_version=preview["client_version"], client_content_hash=preview["content_hash"],
+            )
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                blocked = conn.execute("""SELECT EXISTS(SELECT 1 FROM pg_locks
+                    WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))""").fetchone()[0]
+                if blocked:
+                    break
+                sleep(0.02)
+            conn.commit()
+            assert blocked
+            with pytest.raises(ForbiddenActionError):
+                future.result(timeout=10)
         admin_svc.set_release_permission(target_user_id=dave.user_id, can_release=True, actor_id=adm.user_id)
 
         # Non-release_admin blocked even when authorized on case
@@ -497,20 +640,32 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
             client_content_hash=preview["content_hash"],
         )
 
-        dl1 = review_svc.download_client_report(dave, run_id)
-        dl2 = review_svc.download_client_report(dave, run_id)
+        dl1 = review_svc.download_client_report(dave, run_id, client_version=preview["client_version"])
+        dl2 = review_svc.download_client_report(dave, run_id, client_version=preview["client_version"])
         assert dl1["content_md"] == dl2["content_md"]
         assert dl1["content_hash"] == dl2["content_hash"] == preview["content_hash"]
         assert secret_comment not in dl1["content_md"]
         assert "PRIVATE_QUOTE_M2" not in dl1["content_md"]
 
+        with psycopg.connect(db_url) as conn:
+            conn.execute("""UPDATE report_review_events SET client_version=client_version+1
+                            WHERE run_id=%s AND stage='reviewed'""", (run_id,))
+        with pytest.raises(ConflictAppError, match="chain"):
+            review_svc.get_client_report_preview(carol, run_id)
+        with psycopg.connect(db_url) as conn:
+            conn.execute("""UPDATE report_review_events SET client_version=client_version-1
+                            WHERE run_id=%s AND stage='reviewed'""", (run_id,))
+        if unsigned_origin:
+            assert review_svc.get_frozen_packet(preview["thread_id"], actor=carol)["signature_status"] == "digest_only_unkeyed"
+            return
+
         # Key mismatch / missing key blocks download
         monkeypatch.setenv("COVENANT_PACKET_SIGNING_KEY", "wrong-key")
         with pytest.raises(ConflictAppError):
-            review_svc.download_client_report(dave, run_id)
+            review_svc.download_client_report(dave, run_id, client_version=preview["client_version"])
         monkeypatch.delenv("COVENANT_PACKET_SIGNING_KEY", raising=False)
         with pytest.raises(ConflictAppError):
-            review_svc.download_client_report(dave, run_id)
+            review_svc.download_client_report(dave, run_id, client_version=preview["client_version"])
         monkeypatch.setenv("COVENANT_PACKET_SIGNING_KEY", f"m2-key-{tag}")
 
         # Tampering client_report_versions bytes blocks download
@@ -521,19 +676,20 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
             )
             conn.commit()
         with pytest.raises(ConflictAppError):
-            review_svc.download_client_report(dave, run_id)
+            review_svc.download_client_report(dave, run_id, client_version=preview["client_version"])
 
-        # F5: Historical released unsigned packet (pre-Work Package F, no client_report_versions, no packet_hmac)
+        # Removing a signature must not turn signed history into an unsigned packet.
         with psycopg.connect(db_url) as conn:
-            conn.execute("DELETE FROM client_report_versions WHERE run_id = %s;", (str(run_id),))
-            conn.execute(
-                "UPDATE analysis_runs SET packet_hmac = NULL WHERE id = %s;",
-                (str(run_id),),
-            )
-            conn.execute(
-                "UPDATE report_approvals SET packet_hmac = NULL, client_version = NULL, client_content_hash = NULL, client_content_hmac = NULL WHERE run_id = %s;",
-                (str(run_id),),
-            )
+            conn.execute("UPDATE analysis_runs SET packet_hmac=NULL WHERE id=%s", (run_id,))
+        with pytest.raises(ConflictAppError):
+            review_svc.submit_client_report_version(alice, run_id, expected_digest=digest)
+
+        # Restore the signed fixture and simulate an incompatible renderer.
+        with psycopg.connect(db_url) as conn:
+            conn.execute("""UPDATE analysis_runs r SET packet_hmac=a.packet_hmac
+                            FROM report_approvals a WHERE a.run_id=r.id AND r.id=%s""", (run_id,))
+            conn.execute("""UPDATE client_report_versions SET renderer_version='client-md-v1',
+                            content_md=%s WHERE run_id=%s""", (dl1["content_md"], run_id))
             before_pkt_json = conn.execute(
                 "SELECT review_packet FROM analysis_runs WHERE id = %s;", (str(run_id),)
             ).fetchone()[0]
@@ -565,7 +721,15 @@ def test_c_and_f_db_security_controls_tamper_and_historical_flow(monkeypatch):
             acknowledge_warnings=True,
         )
         assert c_rel["can_download"] is True
-        dl_hist = review_svc.download_client_report(dave, run_id)
+        retry = review_svc.release_client_report_version(
+            dave, run_id, digest=digest, client_version=c_sub["client_version"],
+            client_content_hash=c_sub["content_hash"], acknowledge_warnings=True,
+        )
+        assert retry["can_download"]
+        with psycopg.connect(db_url) as conn:
+            assert conn.execute("SELECT client_version FROM report_approvals WHERE run_id=%s",
+                                (run_id,)).fetchone()[0] == preview["client_version"]
+        dl_hist = review_svc.download_client_report(dave, run_id, client_version=c_sub["client_version"])
         assert dl_hist["content_hash"] == c_sub["content_hash"]
         # Historical review_packet and approval digest remain strictly unchanged
         with psycopg.connect(db_url) as conn:

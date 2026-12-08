@@ -497,17 +497,28 @@ class SwePlanEndToEndTests(SimpleTestCase):
         ).json()
         self.assertEqual(rc_pkt["review_status"], "changes_requested")
         self._post_json(alice, f"/api/runs/{run_id}/submit", {})
-        rev_pkt = self._post_json(carol, f"/api/runs/{run_id}/review", {"digest": digest, "comment": "Verified"}).json()
+        preview = carol.get(f"/api/runs/{run_id}/client-preview").json()
+        binding = {"client_version": preview["client_version"], "client_content_hash": preview["content_hash"]}
+        gate = f"/api/runs/{run_id}/review"
+        for invalid in ({"approved": "false"}, {"client_version": True}, {"comment": ["yes"]}):
+            self.assertEqual(self._post_json(carol, gate, {"digest": digest, **binding, **invalid}).status_code, 400)
+        self.assertEqual(self._post_json(carol, gate, {"digest": digest}).status_code, 400)
+        self.assertEqual(self._post_json(carol, gate, {
+            "digest": digest, **binding, "client_version": preview["client_version"] + 1,
+        }).status_code, 409)
+        rev_pkt = self._post_json(carol, gate, {"digest": digest, "comment": "Verified", **binding}).json()
         self.assertEqual(rev_pkt["review_status"], "reviewed")
 
         # Release Admin releases (idempotent double call + check report_approvals web_user)
+        self.assertEqual(self._post_json(adm, f"/api/runs/{run_id}/release",
+                         {"digest": digest, "acknowledge_warnings": True}).status_code, 400)
         rel_pkt = self._post_json(
-            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True}
+            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True, **binding}
         )
         self.assertEqual(rel_pkt.status_code, 200)
         self.assertEqual(rel_pkt.json()["review_status"], "released")
         rel_dup = self._post_json(
-            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True}
+            adm, f"/api/runs/{run_id}/release", {"digest": digest, "acknowledge_warnings": True, **binding}
         )
         self.assertEqual(rel_dup.status_code, 200)
 
@@ -750,7 +761,12 @@ class SwePlanEndToEndTests(SimpleTestCase):
             digest = pkt["digest"]
 
             # Even if Carol were later reassigned release_admin after reviewing, maker-checker rejects release (409/403)
-            self._post_json(carol, f"/api/runs/{rid}/review", {"digest": digest, "comment": "Checked"})
+            preview = carol.get(f"/api/runs/{rid}/client-preview").json()
+            checked = self._post_json(carol, f"/api/runs/{rid}/review", {
+                "digest": digest, "comment": "Checked", "client_version": preview["client_version"],
+                "client_content_hash": preview["content_hash"],
+            })
+            self.assertEqual(checked.status_code, 200)
             self._post_json(adm, f"/api/admin/users/{self.carol_id}/release-permission", {"can_release_report": True})
             self.assertEqual(
                 self._post_json(adm, f"/api/admin/cases/{cid}/members", {"user_id": str(self.carol_id), "role": "release_admin"}).status_code,
@@ -941,7 +957,8 @@ class SwePlanEndToEndTests(SimpleTestCase):
             },
         )
         self.assertEqual(rel.status_code, 200)
-        client_dl = adm.get(f"/api/runs/{rid}/client-report")
+        self.assertEqual(adm.get(f"/api/runs/{rid}/client-report").status_code, 409)
+        client_dl = adm.get(f"/api/runs/{rid}/client-report?version={preview['client_version']}")
         self.assertEqual(client_dl.status_code, 200)
         self.assertIn("no-store", client_dl["Cache-Control"])
         self.assertEqual(client_dl["X-Content-Type-Options"], "nosniff")

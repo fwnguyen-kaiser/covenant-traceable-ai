@@ -731,6 +731,18 @@ def test_confirm_industry_override_syncs_company_profile_and_postgres_version(mo
             conn.commit()
 
 
+def _recorded_turns(transcript):
+    """Expand multi-turn test fixtures into the records a server would create."""
+    return [{"turn_index": i, "text": text} for i, text in
+            enumerate(transcript.split("\nUser clarification:"))]
+
+
+def _finalize_turns(response, transcript, **kwargs):
+    from covenant_ai.llm.intake_agent import finalize_intake_extraction
+    return finalize_intake_extraction(response, transcript,
+                                      intake_turns=_recorded_turns(transcript), **kwargs)
+
+
 def test_intake_provenance_canonicalization_comparative_adjustment_and_clarified_vnd():
     """Verify canonical key mapping, comparative 2-number add-back verification, and Turn-2 USD supersession."""
     raw = (
@@ -812,7 +824,7 @@ def test_intake_provenance_canonicalization_comparative_adjustment_and_clarified
         }
     )
 
-    prep = extract_intake_from_text(llm, raw)
+    prep = extract_intake_from_text(llm, raw, intake_turns=_recorded_turns(raw))
     # Comparative $480k over $250k is accepted, ambiguous $50k or $80k still requires confirmation
     adjs = prep.merged_answers["adjustment_items"]
     assert len(adjs) == 1 and adjs[0]["amount"] == "480000"
@@ -834,15 +846,19 @@ def test_foreign_balances_require_field_specific_usd_restatements_across_turns()
     )
     raw = "Pumps Co: FY revenue 12M EUR, EBITDA 2M EUR and cash 3M EUR."
     raw += "\nUser clarification: We manufacture pumps."
-    blocked = finalize_intake_extraction(response, raw)
+    blocked = _finalize_turns(response, raw)
     assert blocked.clarify_needed and blocked.clarify_payload["non_usd_currency"] == "EUR"
     assert all(key not in blocked.merged_answers for key in ("cash", "revenue", "ebitda"))
     raw += "\nUser clarification: Revenue is USD 12M.\nUser clarification: Reported EBITDA is $2M."
-    partially_replaced = finalize_intake_extraction(response, raw)
+    assert "revenue" not in finalize_intake_extraction(response, raw).merged_answers
+    partially_replaced = _finalize_turns(response, raw)
     assert partially_replaced.provenance["revenue"].quote_verified
     assert partially_replaced.clarify_needed and "cash" not in partially_replaced.merged_answers
-    final = finalize_intake_extraction(response, raw + "\nUser clarification: Cash $3M.")
+    final = _finalize_turns(response, raw + "\nUser clarification: Cash $3M.")
     assert not final.clarify_needed
+    withdrawn = _finalize_turns(response, raw + "\nUser clarification: Cash $3M.",
+                                locked_overrides={"cash": None})
+    assert withdrawn.merged_answers.get("cash") is None and "cash" not in withdrawn.provenance
 
 
 def test_old_basis_and_gross_owner_pay_cannot_authorize_a_new_valuation():
@@ -856,7 +872,7 @@ def test_old_basis_and_gross_owner_pay_cannot_authorize_a_new_valuation():
                          "amount_usd": "480000", "confidence": 1, "evidence_quote": quote}],
     })
     raw = f"FY adjusted EBITDA $2M, {quote}.\nUser clarification: Figures are LTM."
-    result = finalize_intake_extraction(response, raw)
+    result = _finalize_turns(response, raw)
     assert result.clarify_needed
     assert "ebitda" not in result.merged_answers
     assert "ebitda_period" not in result.merged_answers
@@ -872,14 +888,14 @@ def test_model_only_currency_flag_survives_clarification_and_allows_usd_replacem
         company_name="Pump Co", business_description="Makes pumps", industry="industrial_machinery",
         geography="US", ebitda_period="FY", revenue_usd="12000000", reported_ebitda_usd="2000000",
     )
-    first = finalize_intake_extraction(proposed.model_copy(update={"non_usd_currency_detected": "DKK"}), text)
+    first = _finalize_turns(proposed.model_copy(update={"non_usd_currency_detected": "DKK"}), text)
     assert first.clarify_payload["non_usd_currency"] == "DKK"
     text += "\nUser clarification: We manufacture pumps."
-    resumed = finalize_intake_extraction(proposed, text, existing_answers=first.merged_answers)
+    resumed = _finalize_turns(proposed, text, existing_answers=first.merged_answers)
     assert resumed.clarify_payload["non_usd_currency"] == "DKK"
     assert "revenue" not in resumed.merged_answers and "ebitda" not in resumed.merged_answers
     text += "\nUser clarification: Revenue $12M, EBITDA $2M."
-    corrected = finalize_intake_extraction(proposed, text, existing_answers=resumed.merged_answers)
+    corrected = _finalize_turns(proposed, text, existing_answers=resumed.merged_answers)
     assert not corrected.clarify_needed
 
 
@@ -889,9 +905,9 @@ def test_transaction_date_is_not_the_financial_period_end():
 
     proposed = IntakeExtractionResponse(period_end_date="2025-12-31")
     text = "FY2025 accounts. The acquisition closed on 2025-12-31."
-    assert "period_end_date" not in finalize_intake_extraction(proposed, text).merged_answers
+    assert "period_end_date" not in _finalize_turns(proposed, text).merged_answers
     text += "\nUser clarification: Period end date is 2025-12-31."
-    assert finalize_intake_extraction(proposed, text).merged_answers["period_end_date"] == "2025-12-31"
+    assert _finalize_turns(proposed, text).merged_answers["period_end_date"] == "2025-12-31"
 
 
 def test_dollar_marker_on_ebitda_does_not_assign_usd_to_another_amount():
@@ -900,10 +916,10 @@ def test_dollar_marker_on_ebitda_does_not_assign_usd_to_another_amount():
 
     proposed = IntakeExtractionResponse(revenue_usd="12000000", reported_ebitda_usd="2000000")
     raw = "Revenue 12M in local currency, EBITDA $2M."
-    partial = finalize_intake_extraction(proposed, raw)
+    partial = _finalize_turns(proposed, raw)
     assert "revenue" not in partial.merged_answers and partial.merged_answers["ebitda"] == "2000000"
     for clarified in ("Revenue 12M USD.", "All amounts are in USD: revenue 12M."):
-        result = finalize_intake_extraction(proposed, raw + "\nUser clarification: " + clarified)
+        result = _finalize_turns(proposed, raw + "\nUser clarification: " + clarified)
         assert result.merged_answers["revenue"] == "12000000"
 
 
@@ -916,7 +932,7 @@ def test_overlapping_adjustment_quotes_do_not_double_count_one_charge():
         {"category": "non_recurring_charges", "description": "Cleanup",
          "amount_usd": "100000", "confidence": 1, "evidence_quote": quote} for quote in quotes
     ]})
-    result = finalize_intake_extraction(response, quotes[0])
+    result = _finalize_turns(response, quotes[0])
     assert len(result.merged_answers["adjustment_items"]) == 1
     assert any("adjustment 2" in q for q in result.clarify_payload["questions"])
 
@@ -931,7 +947,7 @@ def test_unsupported_target_identity_fiscal_year_and_routine_expense_require_con
         "adjustments": [{"category": "non_recurring_charges", "description": "Cleanup", "confidence": 1,
                          "amount_usd": "100000", "evidence_quote": "Monthly cleanup expense of $100k"}],
     })
-    result = finalize_intake_extraction(response, raw)
+    result = _finalize_turns(response, raw)
     assert "company_name" not in result.merged_answers
     assert "target_fiscal_year" not in result.merged_answers
     assert result.merged_answers["adjustment_items"] == []
@@ -996,7 +1012,7 @@ def test_period_end_with_embedded_fiscal_year_and_bilingual_usd_revenue():
         target_fiscal_year=2025,
         period_end_date="2025-12-31",
     )
-    prep = finalize_intake_extraction(resp, raw)
+    prep = _finalize_turns(resp, raw)
     assert not prep.clarify_needed
     assert prep.merged_answers["period_end_date"] == "2025-12-31"
     assert prep.merged_answers["revenue"] == "19200000"

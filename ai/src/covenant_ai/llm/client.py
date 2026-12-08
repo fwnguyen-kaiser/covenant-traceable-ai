@@ -242,49 +242,22 @@ def build_default_llm_client(
     return None
 
 
-_TRACE_ENV_VARS = (
-    "LANGCHAIN_TRACING_V2",
-    "LANGSMITH_TRACING",
-    "LANGCHAIN_CALLBACKS_BACKGROUND",
-    "LANGCHAIN_API_KEY",
-    "LANGSMITH_API_KEY",
-)
-
-
 @contextmanager
 def suppress_external_tracing() -> Iterator[None]:
-    """Ensure private deal workflows never emit external trace exports or callbacks."""
-    saved: dict[str, str | None] = {k: os.environ.get(k) for k in _TRACE_ENV_VARS}
-    tok_v1 = tok_v2 = None
-    tc_mod = None
-    try:
-        os.environ["LANGCHAIN_TRACING_V2"] = "false"
-        os.environ["LANGSMITH_TRACING"] = "false"
-        os.environ["LANGCHAIN_CALLBACKS_BACKGROUND"] = "false"
-        os.environ.pop("LANGCHAIN_API_KEY", None)
-        os.environ.pop("LANGSMITH_API_KEY", None)
-        try:
-            from langchain_core.tracers import context as tc_mod
+    """Isolate this execution from ambient LangSmith and runnable callbacks."""
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_core.tracers import context
+    from langsmith import tracing_context
 
-            v2_var = getattr(tc_mod, "tracing_v2_callback_var", None)
-            v1_var = getattr(tc_mod, "tracing_callback_var", None)
-            tok_v2 = v2_var.set(None) if v2_var is not None else None
-            tok_v1 = v1_var.set(None) if v1_var is not None else None
-        except ImportError:
-            tc_mod = None
-            v2_var = v1_var = None
-        yield
+    variables = (var_child_runnable_config, context.tracing_v2_callback_var,
+                 getattr(context, "tracing_callback_var", None))
+    tokens = [(v, v.set(None)) for v in variables if v is not None]
+    try:
+        with tracing_context(enabled=False, parent=False):
+            yield
     finally:
-        if tc_mod is not None:
-            if tok_v1 is not None and v1_var is not None:
-                v1_var.reset(tok_v1)
-            if tok_v2 is not None and v2_var is not None:
-                v2_var.reset(tok_v2)
-        for k, prev in saved.items():
-            if prev is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = prev
+        for var, token in reversed(tokens):
+            var.reset(token)
 
 
 def strip_config_callbacks(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -294,48 +267,39 @@ def strip_config_callbacks(config: dict[str, Any] | None) -> dict[str, Any]:
     return base
 
 
-def _walk_client_chain(client: LLMClient | None) -> list[Any]:
-    out: list[Any] = []
-    visited: set[int] = set()
-    stack: list[Any] = [client] if client is not None else []
-    while stack:
-        cur = stack.pop()
-        if cur is None or id(cur) in visited:
-            continue
-        visited.add(id(cur))
-        out.append(cur)
-        for attr in ("_inner", "inner", "_gemini", "_client", "_showcase", "_intake"):
-            child = getattr(cur, attr, None)
-            if child is not None:
-                stack.append(child)
-    return out
-
-
 def require_local_client(client: LLMClient | None) -> None:
-    """Enforce that only genuine local-only adapters execute inside private deal workflows."""
+    """Admit only known transports. An adapter cannot attest to its own locality."""
     if client is None:
         return
-    for item in _walk_client_chain(client):
-        cls = type(item)
-        if getattr(item, "synthetic_benchmark_only", False) is True:
-            raise ValueError(
-                "This workflow permits only local processing of deal data (synthetic benchmark client rejected)."
-            )
-        if cls.__name__ == "GeminiClient" or cls.__module__ == "covenant_ai.llm.gemini":
-            raise ValueError(
-                "This workflow permits only local processing of deal data (remote Gemini client rejected)."
-            )
-        if getattr(item, "local_only", False) is not True:
-            raise ValueError("This workflow permits only local processing of deal data.")
+    from covenant_ai.llm.fake import FakeLLMClient
+    from covenant_ai.llm.local_demo import LocalShowcaseLLMClient
+
+    if type(client) in (FakeLLMClient, LocalShowcaseLLMClient):
+        if client.local_only and not client.interceptors and "generate_structured" not in vars(client):
+            return
+    else:
+        from covenant_ai.eval.probe_runner import _HybridEvalLLMClient, _TelemetryLLMProxy
+
+        if type(client) is _TelemetryLLMProxy and type(client._inner) in (
+            _HybridEvalLLMClient, FakeLLMClient, LocalShowcaseLLMClient,
+        ):
+            return require_local_client(client._inner)
+        if (type(client) is _HybridEvalLLMClient
+                and type(client._intake) is FakeLLMClient
+                and type(client._showcase) is LocalShowcaseLLMClient):
+            require_local_client(client._intake)
+            return require_local_client(client._showcase)
+    raise ValueError("This workflow permits only local processing of deal data.")
 
 
 def require_synthetic_eval_client(client: LLMClient | None) -> None:
-    """Allow either local-only adapters OR explicitly marked synthetic benchmark wrappers."""
-    if client is None:
-        return
-    if getattr(client, "synthetic_benchmark_only", False) is True:
-        return
-    inner = getattr(client, "_inner", None)
-    if inner is not None and getattr(inner, "synthetic_benchmark_only", False) is True:
+    """Check the remote transport separately from fixture admission in run_eval_case."""
+    from covenant_ai.eval.live_probe import _SyntheticEvalGeminiWrapper
+    from covenant_ai.eval.probe_runner import _TelemetryLLMProxy, _remote_client
+    from covenant_ai.llm.gemini import GeminiClient
+
+    inner = client._inner if type(client) is _TelemetryLLMProxy else client
+    if (type(inner) is _SyntheticEvalGeminiWrapper and type(inner._gemini) is GeminiClient
+            and _remote_client.get() is inner):
         return
     require_local_client(client)

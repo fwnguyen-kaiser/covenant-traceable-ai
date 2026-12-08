@@ -368,8 +368,9 @@ def api_run_report(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> 
 
 @api_view(["POST"])
 def api_run_submit(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
+    data = _parse_json(request)
     pkt = ReviewService(_repo()).submit_for_review(
-        actor, run_id, expected_digest=_parse_json(request).get("digest"),
+        actor, run_id, expected_digest=data.get("digest"), disclosures=data.get("disclosures"),
     )
     return JsonResponse(pkt)
 
@@ -410,6 +411,8 @@ def api_run_request_changes(request: HttpRequest, actor: ActorContext, run_id: U
 @api_view(["POST"])
 def api_run_review(request: HttpRequest, actor: ActorContext, run_id: UUID) -> JsonResponse:
     data = _parse_json(request)
+    if "approved" in data and data["approved"] is not True:
+        raise ValidationAppError("Use request-changes to decline a submission.")
     c_ver, c_hash = _parse_client_binding(data)
     pkt = ReviewService(_repo()).review_decision(
         actor,
@@ -457,7 +460,7 @@ def api_run_client_review(request: HttpRequest, actor: ActorContext, run_id: UUI
         result = svc.submit_client_report_version(
             actor,
             run_id,
-            expected_digest=data.get("digest") if isinstance(data.get("digest"), str) else None,
+            expected_digest=data.get("digest"), disclosures=data.get("disclosures"),
         )
     elif action in {"review", "approve", "request_changes", "request-changes"}:
         if "approved" in data and not isinstance(data.get("approved"), bool):
@@ -474,12 +477,14 @@ def api_run_client_review(request: HttpRequest, actor: ActorContext, run_id: UUI
             approved = bool(data["approved"])
         else:
             approved = action == "approve"
+            if "approved" in data and data["approved"] != approved:
+                raise ValidationAppError("The decision conflicts with the requested action.")
         result = svc.review_client_report_version(
             actor,
             run_id,
             digest=str(data.get("digest") or ""),
             approved=approved,
-            comment=str(data.get("comment") or "") if data.get("comment") is not None else None,
+            comment=data.get("comment"),
             client_version=c_ver,
             client_content_hash=c_hash,
         )
@@ -501,8 +506,10 @@ def api_run_client_review(request: HttpRequest, actor: ActorContext, run_id: UUI
 
 
 @api_view(["GET"])
-def api_run_client_report(_request: HttpRequest, actor: ActorContext, run_id: UUID) -> HttpResponse:
-    artifact = ReviewService(_repo()).download_client_report(actor, run_id)
+def api_run_client_report(request: HttpRequest, actor: ActorContext, run_id: UUID) -> HttpResponse:
+    raw_version = request.GET.get("version", "")
+    version = int(raw_version) if raw_version.isascii() and raw_version.isdecimal() and len(raw_version) <= 10 else None
+    artifact = ReviewService(_repo()).download_client_report(actor, run_id, client_version=version)
     resp = HttpResponse(artifact["content_md"], content_type="text/markdown; charset=utf-8")
     resp["Content-Disposition"] = f'attachment; filename="{artifact["filename"]}"'
     resp["Cache-Control"] = "private, no-store, no-cache, must-revalidate"

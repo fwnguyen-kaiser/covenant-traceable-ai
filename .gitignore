@@ -34,8 +34,14 @@ htmlcov/
 # Track only canonical project documentation; keep local notes, plans, and PDFs untracked.
 *.md
 !/README.md
+!/ai/README.md
+!/ai/src/covenant_ai/app/README.md
+!/ai/src/covenant_ai/graph/README.md
+!/ai/src/covenant_ai/providers/README.md
+!/web/README.md
 docs/*
 !docs/README.md
+!docs/documentation-execution-plan.md
 !docs/product.md
 !docs/architecture.md
 !docs/reference.md

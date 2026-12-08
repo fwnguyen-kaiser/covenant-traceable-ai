@@ -55,7 +55,7 @@ def create_company_profile_from_intake(
     answers: Mapping[str, Any],
     stage: Stage = Stage.MVP,
     *,
-    trusted_server_metadata: bool = True,
+    trusted_server_metadata: bool = False,
 ) -> tuple[CompanyProfile, EbitdaAdjustmentSchedule]:
     """Validate intake answers and build CompanyProfile with normalized EBITDA.
 
@@ -121,6 +121,8 @@ def create_company_profile_from_intake(
     if answers.get("one_off_items") and str(answers["one_off_items"]).strip().lower() not in ("none", "no", "0"):
         raise ValueError("Supply one-off items as structured adjustment_items with category, description and amount.")
     raw_schedule = answers.get("adjustment_schedule")
+    if raw_schedule is not None and not trusted_server_metadata:
+        raise ValueError("Server-owned schedules cannot be supplied. Use individual adjustment inputs.")
     if isinstance(raw_schedule, Mapping):
         raw_schedule = EbitdaAdjustmentSchedule.model_validate(raw_schedule)
     if isinstance(raw_schedule, EbitdaAdjustmentSchedule):
@@ -135,6 +137,8 @@ def create_company_profile_from_intake(
             items: list[AdjustmentLineItem] = []
             for item in raw_items:
                 if isinstance(item, AdjustmentLineItem):
+                    if not trusted_server_metadata:
+                        raise ValueError("Server-owned adjustment models require trusted deserialization.")
                     items.append(item)
                 elif isinstance(item, dict):
                     if not trusted_server_metadata and any(

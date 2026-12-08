@@ -1,67 +1,78 @@
-"""Generate strong local Django & HMAC signing secrets outside version control."""
+"""Create missing local secrets without printing or rotating them."""
 from __future__ import annotations
 
+import os
 import secrets
+import stat
+import subprocess
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
 
-def mint_local_secrets() -> tuple[str, str]:
-    """Generate high-entropy URL-safe secrets (64+ chars) passing Django W009 and HMAC-SHA256."""
-    django_secret = secrets.token_urlsafe(48)
-    packet_hmac_key = secrets.token_urlsafe(48)
-    return django_secret, packet_hmac_key
+ROOT = Path(__file__).resolve().parents[4]
+
+
+def _destination(path: str) -> Path:
+    target = Path(path).absolute()
+    if target.name != ".env" or target.resolve() != target or target.is_symlink():
+        raise CommandError("Use a regular, untracked .env destination.")
+    if target.exists() and (not target.is_file() or target.stat().st_nlink != 1):
+        raise CommandError("Refusing a linked or nonregular destination.")
+    if any((p / ".git").exists() for p in target.parents):
+        result = subprocess.run(
+            ["git", "-C", str(target.parent), "check-ignore", "-q", "--", ".env"],
+            capture_output=True, check=False,
+        )
+        if result.returncode != 0:
+            raise CommandError("Refusing a tracked or non-ignored destination.")
+    return target
 
 
 class Command(BaseCommand):
-    help = "Generate local DJANGO_SECRET_KEY and COVENANT_PACKET_SIGNING_KEY values (never committed)."
+    requires_system_checks = []
+    help = "Append a missing Django secret. Use --packet-key separately to enable packet signing."
 
     def add_arguments(self, parser) -> None:
-        parser.add_argument(
-            "--write-env",
-            action="store_true",
-            help="Write generated secrets to an existing or new local .env file cleanly.",
-        )
-        parser.add_argument(
-            "--env-path",
-            default=".env",
-            help="Target .env path when --write-env is set (must not be tracked in Git).",
-        )
+        parser.add_argument("--write-env", action="store_true")
+        parser.add_argument("--env-path", default=str(ROOT / ".env"))
+        parser.add_argument("--packet-key", action="store_true",
+                            help="Set up only the packet signing key. Back it up before use.")
 
     def handle(self, *args, **options) -> None:
-        django_secret, packet_hmac_key = mint_local_secrets()
         if not options["write_env"]:
-            self.stdout.write("Generated fresh local secrets (sessions signed under prior DJANGO_SECRET_KEY will expire on rotation):")
-            self.stdout.write(f"DJANGO_SECRET_KEY={django_secret}")
-            self.stdout.write(f"COVENANT_PACKET_SIGNING_KEY={packet_hmac_key}")
+            self.stdout.write("No changes. Use --write-env to create a missing key.")
             return
-
-        target = Path(options["env_path"]).resolve()
-        if target.name == ".env.example":
-            raise CommandError("Refusing to write real secrets into tracked .env.example.")
-        existing_lines = target.read_text(encoding="utf-8").splitlines() if target.is_file() else []
-        updated_lines: list[str] = []
-        seen_dj = False
-        seen_hmac = False
-        for line in existing_lines:
-            stripped = line.strip()
-            if stripped.startswith("DJANGO_SECRET_KEY="):
-                updated_lines.append(f"DJANGO_SECRET_KEY={django_secret}")
-                seen_dj = True
-            elif stripped.startswith("COVENANT_PACKET_SIGNING_KEY="):
-                updated_lines.append(f"COVENANT_PACKET_SIGNING_KEY={packet_hmac_key}")
-                seen_hmac = True
-            else:
-                updated_lines.append(line)
-        if not seen_dj:
-            updated_lines.append(f"DJANGO_SECRET_KEY={django_secret}")
-        if not seen_hmac:
-            updated_lines.append(f"COVENANT_PACKET_SIGNING_KEY={packet_hmac_key}")
-        target.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Wrote fresh 64+ char secrets to {target.name}. "
-                "Existing sessions under the previous DJANGO_SECRET_KEY will require re-authentication."
-            )
-        )
+        name = "COVENANT_PACKET_SIGNING_KEY" if options["packet_key"] else "DJANGO_SECRET_KEY"
+        target = _destination(options["env_path"])
+        if name in os.environ:
+            self.stdout.write(f"Preserved {name} from the environment.")
+            return
+        lock = target.with_name(".env.setup-lock")
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise CommandError("Key setup is already locked. Check for another setup process.") from exc
+        try:
+            flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(target, flags, 0o600), "a+b") as stream:
+                info = os.fstat(stream.fileno())
+                if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                    raise CommandError("Refusing a linked or nonregular file.")
+                stream.seek(0)
+                data = stream.read()
+                try:
+                    lines = data.decode("utf-8-sig").splitlines()
+                except UnicodeError:
+                    raise CommandError("Expected a UTF-8 .env file.") from None
+                for line in lines:
+                    field, sep, _ = line.partition("=")
+                    if sep and field.strip().removeprefix("export ").strip() == name:
+                        self.stdout.write(f"Preserved {name}. Check any placeholder manually.")
+                        return
+                newline = b"\r\n" if b"\r\n" in data else b"\n"
+                prefix = newline if data and not data.endswith(b"\n") else b""
+                stream.write(prefix + f"{name}={secrets.token_urlsafe(48)}".encode() + newline)
+            self.stdout.write(f"Created {name}. Keep a private backup.")
+        finally:
+            lock.unlink()

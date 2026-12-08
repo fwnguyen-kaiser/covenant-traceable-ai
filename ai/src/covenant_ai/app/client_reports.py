@@ -3,13 +3,18 @@ from __future__ import annotations
 
 import hashlib
 import re
+from datetime import date
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-CLIENT_RENDERER_VERSION = "client-md-v1"
+from covenant_ai.domain.models import AdjustmentCategory
+from covenant_ai.domain.evidence import MethodologyVersion
+from covenant_ai.domain.valuation import BASE_LIMITATIONS
+
+CLIENT_RENDERER_VERSION = "client-md-v2"
 CLIENT_VALUATION_BASIS = "Indicative Public Comparable Valuation (Non-Binding)"
 
 _UUID_RE = re.compile(
@@ -146,6 +151,7 @@ class ClientValuationReport(BaseModel):
     excluded_peers: tuple[ClientExcludedPeer, ...] = ()
     comparability: ClientComparabilitySummary | None = None
     material_limitations: tuple[str, ...] = ()
+    unresolved_disclosures: tuple[str, ...] = ()
     audit_status_summary: str
 
 
@@ -199,26 +205,26 @@ def _sanitize_client_text(value: Any, *, max_len: int = 240, fallback: str = "")
         return fallback
     if len(text) > max_len:
         text = text[: max_len - 3].rstrip() + "..."
-    return text
+    # External Markdown viewers may interpret HTML, image URLs and table separators.
+    return re.sub(r"([\\\[\]<>|*_!~\x60])", r"\\\1", text)
 
 
-def _sanitize_public_source_ref(value: Any) -> str | None:
-    """Allow only public SEC/exchange reference strings; reject host paths or internal tokens."""
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    if (
-        _WIN_PATH_RE.search(raw)
-        or _POSIX_PATH_RE.search(raw)
-        or _CACHE_PATH_RE.search(raw)
-        or _DSN_RE.search(raw)
-        or _EMAIL_RE.search(raw)
-    ):
-        return None
-    cleaned = _sanitize_client_text(raw, max_len=200)
-    if not cleaned or "[redacted]" in cleaned:
-        return None
-    return cleaned
+def _iso_date(value: Any) -> str:
+    try:
+        return date.fromisoformat(str(value)).isoformat()
+    except ValueError:
+        return "Unrecorded"
+
+
+def _date_span(values: Any) -> str | None:
+    if isinstance(values, (list, tuple)) and len(values) == 2:
+        return f"{_iso_date(values[0])} to {_iso_date(values[1])}"
+    return None
+
+
+def _ticker(value: Any) -> str:
+    symbol = str(value).upper()
+    return symbol if re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,9}", symbol) else "Unrecorded"
 
 
 def _sanitize_exclusion_reason(raw_reason: Any) -> str:
@@ -240,27 +246,17 @@ def _sanitize_exclusion_reason(raw_reason: Any) -> str:
         if "market cap" in lower or "price" in lower:
             return "Excluded: Point-in-time market capitalization pricing data was unavailable."
         return "Excluded: Required public SEC filing data was incomplete or unavailable."
-    cleaned = _sanitize_client_text(msg, max_len=180)
-    if not cleaned or "[redacted]" in cleaned:
-        return "Excluded during peer comparability and financial quality screening."
-    return cleaned
-
-
-def _format_industry_label(raw_industry: Any) -> str:
-    s = str(raw_industry or "Unspecified Industry").strip()
-    if not s:
-        return "Unspecified Industry"
-    return s.replace("_", " ").title()
+    return "Excluded during peer comparability and financial quality screening."
 
 
 def _format_period_label(profile: dict[str, Any], target_period: str) -> str:
     fy = profile.get("target_fiscal_year")
     pe = profile.get("period_end_date")
-    if target_period == "FY" and fy is not None:
+    if target_period == "FY" and re.fullmatch(r"[0-9]{4}", str(fy)):
         return f"FY{fy}"
     if target_period == "LTM" and pe:
-        return f"LTM ending {pe}"
-    return target_period or "FY"
+        return f"LTM ending {_iso_date(pe)}"
+    return target_period if target_period in {"FY", "LTM"} else "Unrecorded"
 
 
 def _build_range(
@@ -287,34 +283,131 @@ def _build_range(
     )
 
 
-def _extract_peer_public_sources(
-    ticker: str,
-    peer_financials: list[dict[str, Any]],
-    sources: list[dict[str, Any]],
-) -> tuple[str, ...]:
-    refs: list[str] = []
-    for pf in peer_financials:
-        if not isinstance(pf, dict):
+def _peer_evidence(packet: dict, ticker: str) -> tuple[str, str, str, tuple[str, ...]]:
+    """Use the exact frozen origin selection from the valuation bridge."""
+    selected = packet.get("lineage", {}).get("ev_mid", {}).get("peer_snapshot_ids", {})
+    ids = set(selected.get(ticker, []))
+    dates = {}
+    refs = set()
+    for point in packet.get("sources") or []:
+        if point.get("peer_ticker") != ticker or (selected and point.get("snapshot_id") not in ids):
             continue
-        if str(pf.get("ticker") or "").upper() != ticker:
-            continue
-        mref = _sanitize_public_source_ref(pf.get("market_cap_source_ref"))
-        if mref and mref not in refs:
-            refs.append(mref)
-    for src in sources:
-        if not isinstance(src, dict):
-            continue
-        if str(src.get("peer_ticker") or "").upper() != ticker:
-            continue
-        if str(src.get("source_type") or "").lower() not in {"sec_filing", "market_data"}:
-            continue
-        sref = _sanitize_public_source_ref(src.get("source_ref"))
-        if sref and sref not in refs:
-            refs.append(sref)
-    return tuple(refs[:6])
+        ref = point.get("source_ref") or ""
+        source_type = str(point.get("source_type", "")).lower()
+        if source_type in {"sec_filing", "market_data"} and re.search(r"\b(SEC|10-K|10-Q)\b", ref):
+            for accession in re.findall(r"\b(?:accn:|FY:|prior:|accession )([0-9]{10}-[0-9]{2}-[0-9]{6})\b", ref):
+                refs.add(f"SEC accession {accession}")
+        end = _iso_date(point.get("period_end"))
+        if point.get("metric") == "income_continuing_ops":
+            dates["period_end"] = end
+            filed = re.search(r"\bfiled:(\d{4}-\d{2}-\d{2})\b", ref)
+            dates["filing_date"] = _iso_date(point.get("filing_date") or (filed and filed[1]))
+        if point.get("metric") == "market_cap":
+            dates["market_cap_date"] = end
+            if source_type == "market_data" and end != "Unrecorded" and (
+                f"Yahoo Finance chart API daily close; ticker={ticker}; date={end};" in ref
+            ):
+                refs.add(f"Yahoo Finance daily close on {end}")
+    if not selected:
+        for peer in packet.get("peer_financials") or []:
+            if peer.get("ticker") == ticker:
+                for key in ("period_end", "filing_date", "market_cap_date"):
+                    dates.setdefault(key, _iso_date(peer.get(key)))
+    return (
+        dates.get("period_end", "Unrecorded"),
+        dates.get("filing_date", "Unrecorded"),
+        dates.get("market_cap_date", "Unrecorded"),
+        tuple(sorted(refs)),
+    )
 
 
-def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationReport:
+_RISKS = {
+    "nci_material": "Material noncontrolling interests affect comparability of enterprise values.",
+    "nci_unassessable": "Noncontrolling interests could not be assessed for materiality.",
+    "equity_method_exposure": "Equity-method exposure can affect peer multiples. No automatic EBIT or EV adjustment was made.",
+    "equity_method_asymmetric_disclosure": "Evidence covers only one side of equity-method activity, limiting comparability.",
+    "small_peer_count": "The small peer group makes the estimated range less reliable.",
+    "excluded_or_failed_peers": "Some candidates were excluded, reducing benchmark coverage.",
+    "equity_inputs_missing": "Equity value requires evidence for both debt and cash.",
+    "statistical_outliers_present": "Statistical outliers are retained and may widen the range.",
+    "price_date_spread_wide": "Peer prices span different market conditions, limiting comparability.",
+    "stale_market_cap": "Some share prices predate the valuation by a material interval.",
+    "lmm_size_spread": "The target is smaller than the public cohort. Scale and liquidity differences can overstate value.",
+    "customer_concentration": "Customer concentration exposes earnings to the loss of a major customer.",
+    "safe_fallback_triggered": "Automated commentary failed verification. Rely on the documented inputs and computed results.",
+}
+_RISKS["equity_method_disclosed"] = _RISKS["equity_method_exposure"]
+
+# Older snapshots carry display strings. Publish only the corresponding fixed explanation.
+_LIMITATIONS = {
+    "Target revenue was not supplied": "Revenue was unavailable for an EV/Sales estimate.",
+    "Peer group has fewer than ": _RISKS["small_peer_count"],
+    "Tukey statistical outlier": _RISKS["statistical_outliers_present"],
+    "Non-outlier observations": "Quartile flags identify observations outside the middle half of the cohort.",
+    "Market Cap Comparability Warning": _RISKS["price_date_spread_wide"],
+    "Stale Market Data Warning": _RISKS["stale_market_cap"],
+    "Look-Ahead Guard": "Peers with later evidence were excluded to preserve the valuation date.",
+    "Equity value is unavailable": _RISKS["equity_inputs_missing"],
+    "Target Equity Bridge assumes": "The bridge assumes normalized working capital and omits undocumented optional claims.",
+    "Distressed Capital Structure": "Bridge deductions impair common equity across the entire range.",
+    "High Leverage Warning": "Bridge deductions impair common equity at the lower bound.",
+    "Peer cover-date prices span ": "Peer prices use individual cover dates, limiting price comparability.",
+    "LMM Size-Tier Spread Note": _RISKS["lmm_size_spread"],
+    "Customer Concentration Risk": _RISKS["customer_concentration"],
+    "Target Revenue Model:": "Differences in revenue models may affect multiple comparability.",
+    "Target Capital Intensity:": "EBITDA excludes capital spending required to maintain operations.",
+    "Hybrid LLM narrative failed self-audit": _RISKS["safe_fallback_triggered"],
+}
+
+
+def _disclosures(packet: dict, resolutions: dict[str, str]) -> tuple[list[str], list[str]]:
+    valuation = packet["valuation"]
+    published: list[str] = []
+    unknown: list[str] = []
+
+    def add(label: str, explanation: str | None) -> None:
+        if not explanation:
+            unknown.append(label)
+            explanation = resolutions.get(label)
+            if label in resolutions:
+                if not isinstance(explanation, str) or not 1 <= len(explanation.strip()) <= 500:
+                    raise ValueError("Client disclosures must contain 1 to 500 characters.")
+                explanation = _sanitize_client_text(explanation, max_len=500)
+                if not explanation or "redacted" in explanation.lower() or re.search(r"https?://|www\.", explanation, re.I):
+                    raise ValueError("Replace private details with a client-facing explanation.")
+        if explanation and explanation not in published:
+            published.append(explanation)
+
+    for i, code in enumerate(valuation.get("risk_codes") or [], 1):
+        add(f"Risk {i}", _RISKS.get(code))
+    duplicate_notes = set()
+    for ticker, flags in sorted((valuation.get("peer_flags") or {}).items()):
+        for i, (code, note) in enumerate(sorted(flags.items()), 1):
+            duplicate_notes.add(f"{ticker}: {note}")
+            add(f"{_ticker(ticker)} flag {i}", _RISKS.get(code))
+    for group, items in (
+        ("Limitation", valuation.get("limitations")),
+        ("Inconsistency", packet.get("inconsistencies")),
+    ):
+        for i, note in enumerate(items or [], 1):
+            if note in duplicate_notes:
+                continue
+            explanation = next((v for k, v in _LIMITATIONS.items() if str(note).startswith(k)), None)
+            add(f"{group} {i}", note if note in BASE_LIMITATIONS else explanation)
+    findings = packet.get("audit_findings") or []
+    for i, finding in enumerate(findings, 1):
+        rule = str(finding.get("rule", "")) if isinstance(finding, dict) else ""
+        if rule == "recorded_inconsistencies" and packet.get("inconsistencies"):
+            continue
+        add(f"Audit finding {i}", _RISKS.get(rule.removeprefix("missing_")))
+    if packet.get("audit_verdict") == "warn" and not (findings or packet.get("inconsistencies")):
+        add("Audit warning", None)
+    if set(resolutions) - set(unknown):
+        raise ValueError("Client disclosures do not match the frozen findings.")
+    return published, [label for label in unknown if label not in resolutions]
+
+
+def build_client_valuation_report(packet: dict[str, Any], disclosures: dict[str, str] | None = None) -> ClientValuationReport:
     """Construct a strict typed ClientValuationReport strictly from allowlisted review_packet fields."""
     if not isinstance(packet, dict):
         raise ValueError("Frozen review packet must be a mapping.")
@@ -327,12 +420,13 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
     if not isinstance(schedule, dict):
         schedule = profile.get("adjustment_schedule") if isinstance(profile.get("adjustment_schedule"), dict) else {}
 
-    target_period = str(packet.get("target_period") or val.get("ebitda_period") or "FY")
+    target_period = str(packet.get("target_period") or val.get("ebitda_period") or profile.get("ebitda_period") or "Unrecorded")
     period_label = _format_period_label(profile, target_period)
     company_name = _sanitize_client_text(profile.get("company_name"), max_len=120, fallback="Target Company")
-    geography = _sanitize_client_text(profile.get("geography"), max_len=80, fallback="US")
-    industry_label = _format_industry_label(profile.get("industry"))
-    method_version = _sanitize_client_text(packet.get("method_version"), max_len=60, fallback="cover-gaap-v2")
+    geography = _sanitize_client_text(profile.get("geography"), max_len=80, fallback="Unrecorded")
+    industry_label = _sanitize_client_text(str(profile.get("industry") or "Unrecorded").replace("_", " ").title())
+    method = packet.get("method_version")
+    method_version = method if method in tuple(MethodologyVersion) else "Unrecorded"
 
     revenue = _to_decimal_or_none(profile.get("revenue"))
     normalized_ebitda = _to_decimal_or_none(
@@ -345,8 +439,6 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
         if schedule.get("reported_ebitda") is not None
         else profile.get("reported_ebitda")
     )
-    if reported_ebitda is None:
-        reported_ebitda = normalized_ebitda
 
     adj_items: list[ClientAdjustmentItem] = []
     raw_items = schedule.get("line_items") if isinstance(schedule.get("line_items"), list) else []
@@ -357,8 +449,10 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
             amt = _to_decimal_or_none(item.get("amount"))
             if amt is None:
                 continue
-            cat = _sanitize_client_text(item.get("category"), max_len=48, fallback="adjustment")
-            desc = _sanitize_client_text(item.get("description"), max_len=140, fallback="EBITDA normalization adjustment")
+            cat = item.get("category", "other")
+            if cat not in set(AdjustmentCategory):
+                cat = "other"
+            desc = cat.replace("_", " ").capitalize()
             adj_items.append(ClientAdjustmentItem(category=cat, description=desc, amount=amt))
     else:
         for field_name, cat_name, label in (
@@ -391,7 +485,8 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
         val.get("ev_high"),
         val.get("ev_arithmetic_midpoint"),
     )
-    assert ev_ebitda_range is not None
+    if ev_ebitda_range is None:
+        raise ValueError("The frozen enterprise value range is incomplete.")
 
     equity_bridge = val.get("target_equity_bridge") if isinstance(val.get("target_equity_bridge"), dict) else {}
     total_debt = _to_decimal_or_none(
@@ -466,17 +561,6 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
         else None
     )
 
-    peer_financials = [p for p in (packet.get("peer_financials") or []) if isinstance(p, dict)]
-    sources = [s for s in (packet.get("sources") or []) if isinstance(s, dict)]
-    peer_dates = {
-        str(p.get("ticker") or "").upper(): (
-            str(p.get("period_end") or "N/A"),
-            str(p.get("filing_date") or "N/A"),
-            str(p.get("market_cap_date") or "N/A"),
-        )
-        for p in peer_financials
-        if p.get("ticker")
-    }
     multiples_used = val.get("multiples_used") if isinstance(val.get("multiples_used"), dict) else {}
     sales_multiples = val.get("sales_multiples_used") if isinstance(val.get("sales_multiples_used"), dict) else {}
     outlier_flags = val.get("outlier_flags") if isinstance(val.get("outlier_flags"), dict) else {}
@@ -485,7 +569,7 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
     peer_flags = val.get("peer_flags") if isinstance(val.get("peer_flags"), dict) else {}
 
     peer_rows: list[ClientPeerRow] = []
-    for raw_ticker, raw_mult in multiples_used.items():
+    for raw_ticker, raw_mult in sorted(multiples_used.items()):
         ticker = str(raw_ticker).upper()
         mult = _to_decimal_or_none(raw_mult)
         if mult is None:
@@ -493,21 +577,18 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
         sm = _to_decimal_or_none(sales_multiples.get(raw_ticker) if raw_ticker in sales_multiples else sales_multiples.get(ticker))
         notes: list[str] = []
         if stat_flags.get(ticker):
-            notes.append(_sanitize_client_text(f"Statistical Outlier: {stat_flags[ticker]}", max_len=140))
+            notes.append("Statistical outlier retained in benchmark.")
         if quartile_flags.get(ticker):
-            notes.append(_sanitize_client_text(f"Quartile Note: {quartile_flags[ticker]}", max_len=140))
+            notes.append("Outside the interquartile range.")
         if not notes and outlier_flags.get(ticker):
-            notes.append(_sanitize_client_text(str(outlier_flags[ticker]), max_len=140))
-        if isinstance(peer_flags.get(ticker), dict):
-            for v in peer_flags[ticker].values():
-                cleaned_flag = _sanitize_client_text(v, max_len=120)
-                if cleaned_flag and cleaned_flag not in notes:
-                    notes.append(cleaned_flag)
-        pe_s, fd_s, mc_s = peer_dates.get(ticker, ("N/A", "N/A", "N/A"))
-        pub_sources = _extract_peer_public_sources(ticker, peer_financials, sources)
+            notes.append("Flagged multiple retained in benchmark.")
+        for code in sorted(peer_flags.get(ticker) or {}):
+            if code in _RISKS:
+                notes.append(_RISKS[code])
+        pe_s, fd_s, mc_s, pub_sources = _peer_evidence(packet, ticker)
         peer_rows.append(
             ClientPeerRow(
-                ticker=ticker,
+                ticker=_ticker(ticker),
                 period_end=pe_s,
                 filing_date=fd_s,
                 market_cap_date=mc_s,
@@ -539,12 +620,13 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
     seen_excluded: set[str] = set()
     screening_failures = packet.get("screening_failures") if isinstance(packet.get("screening_failures"), dict) else {}
     failed_peers = packet.get("failed_peers") if isinstance(packet.get("failed_peers"), dict) else {}
-    for raw_t, raw_r in list(screening_failures.items()) + list(failed_peers.items()):
+    excluded_peers = val.get("excluded_peers") or {}
+    for raw_t, raw_r in sorted({**excluded_peers, **screening_failures, **failed_peers}.items()):
         t = str(raw_t).upper()
         if not t or t in seen_excluded:
             continue
         seen_excluded.add(t)
-        excluded.append(ClientExcludedPeer(ticker=t, reason=_sanitize_exclusion_reason(raw_r)))
+        excluded.append(ClientExcludedPeer(ticker=_ticker(t), reason=_sanitize_exclusion_reason(raw_r)))
 
     comp = val.get("data_comparability") if isinstance(val.get("data_comparability"), dict) else {}
     comparability = None
@@ -553,22 +635,14 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
         fd_rng = comp.get("filing_date_range")
         mc_rng = comp.get("price_date_range")
         comparability = ClientComparabilitySummary(
-            valuation_as_of_date=_sanitize_client_text(comp.get("valuation_as_of_date"), fallback="Unpinned (cover-date aligned)"),
-            period_end_span=f"{pe_rng[0]} to {pe_rng[1]}" if isinstance(pe_rng, list) and len(pe_rng) == 2 else None,
-            filing_date_span=f"{fd_rng[0]} to {fd_rng[1]}" if isinstance(fd_rng, list) and len(fd_rng) == 2 else None,
-            price_date_span=f"{mc_rng[0]} to {mc_rng[1]}" if isinstance(mc_rng, list) and len(mc_rng) == 2 else None,
+            valuation_as_of_date=_iso_date(comp.get("valuation_as_of_date") or val.get("valuation_as_of_date")),
+            period_end_span=_date_span(pe_rng),
+            filing_date_span=_date_span(fd_rng),
+            price_date_span=_date_span(mc_rng),
             price_date_spread_days=int(comp["price_date_spread_days"]) if comp.get("price_date_spread_days") is not None else None,
         )
 
-    limitations: list[str] = []
-    if ev_only:
-        limitations.append(
-            "Enterprise Value Only: Implied Equity Value cannot be computed because Target Total Debt and/or Cash is Missing / Not Provided."
-        )
-    for lim in val.get("limitations") or []:
-        cleaned_lim = _sanitize_client_text(lim, max_len=240)
-        if cleaned_lim and cleaned_lim not in limitations:
-            limitations.append(cleaned_lim)
+    limitations, unresolved = _disclosures(packet, disclosures or {})
 
     fact_codes: list[str] = []
     if ev_only:
@@ -616,7 +690,8 @@ def build_client_valuation_report(packet: dict[str, Any]) -> ClientValuationRepo
         excluded_peers=tuple(excluded),
         comparability=comparability,
         material_limitations=tuple(limitations),
-        audit_status_summary=audit_summary,
+        unresolved_disclosures=tuple(unresolved),
+        audit_status_summary="Material disclosures pending review." if unresolved else audit_summary,
     )
 
 
@@ -648,6 +723,8 @@ def render_client_markdown(report: ClientValuationReport) -> str:
             f"**{_fmt_money_or_missing(eq_r.p75_high)}** | **Median-Based Equity Value**: **{_fmt_money_or_missing(eq_r.median_based_mid)}** | "
             f"Arithmetic Range Midpoint ((Low+High)/2): {_fmt_money_or_missing(eq_r.arithmetic_midpoint)}"
         )
+    elif cb.total_debt is not None and cb.cash is not None:
+        lines.append("- **Enterprise Value Only**. The frozen equity range is unrecorded.")
     else:
         lines.append(
             "- **Valuation Scope Limitation (Enterprise Value Only)**: Implied Equity Value is not presented because "
@@ -759,8 +836,10 @@ def render_client_markdown(report: ClientValuationReport) -> str:
             lines.append(f"- **Peer SEC Filing Dates**: {c.filing_date_span}")
         if c.price_date_span:
             lines.append(
-                f"- **Market Cap Alignment Dates**: {c.price_date_span} ({c.price_date_spread_days or 0} calendar days spread)"
+                f"- **Market Cap Alignment Dates**: {c.price_date_span} ({c.price_date_spread_days if c.price_date_spread_days is not None else 'Unrecorded'} calendar days spread)"
             )
+    else:
+        lines.append("- **Valuation As-Of Reference Date**: Unrecorded")
     if report.material_limitations:
         for lim in report.material_limitations:
             lines.append(f"- {lim}")
@@ -772,9 +851,9 @@ def render_client_markdown(report: ClientValuationReport) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_client_report_artifact(packet: dict[str, Any]) -> tuple[ClientValuationReport, str, str]:
+def render_client_report_artifact(packet: dict[str, Any], disclosures: dict[str, str] | None = None) -> tuple[ClientValuationReport, str, str]:
     """Build typed client report, render canonical Markdown, and return (model, content_md, sha256_hash)."""
-    report = build_client_valuation_report(packet)
+    report = build_client_valuation_report(packet, disclosures)
     content_md = render_client_markdown(report)
     return report, content_md, content_sha256_hash(content_md)
 

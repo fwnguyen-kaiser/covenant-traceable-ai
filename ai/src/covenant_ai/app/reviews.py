@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from typing import Any
 from uuid import UUID
 
@@ -11,7 +12,6 @@ import psycopg
 from covenant_ai.app.authz import ActorContext, AuthorizationService
 from covenant_ai.app.client_reports import (
     CLIENT_RENDERER_VERSION,
-    build_client_valuation_report,
     content_sha256_hash,
     render_client_report_artifact,
     suggest_client_report_filename,
@@ -24,6 +24,16 @@ from covenant_ai.app.errors import (
 )
 from covenant_ai.app.telemetry import emit_security_event
 from covenant_ai.domain.evidence import inspect_v2_packet_remediation_warnings
+
+from covenant_ai.providers.postgres_repo import (
+    PostgresCaseRepository,
+    compute_client_report_hmac,
+    compute_review_event_hash,
+    packet_sha256_digest,
+    resolve_packet_signing_key,
+    verify_client_report_hmac,
+    verify_packet_record,
+)
 
 MAX_REVIEW_COMMENT_LEN = 2000
 
@@ -43,15 +53,7 @@ def _fail_integrity(
         reason_code=reason_code,
     )
     return ConflictAppError(message)
-from covenant_ai.providers.postgres_repo import (
-    PostgresCaseRepository,
-    compute_client_report_hmac,
-    compute_review_event_hash,
-    packet_sha256_digest,
-    resolve_packet_signing_key,
-    verify_client_report_hmac,
-    verify_stored_packet_hmac,
-)
+
 
 
 def compute_packet_digest(packet: dict[str, Any]) -> str:
@@ -59,99 +61,149 @@ def compute_packet_digest(packet: dict[str, Any]) -> str:
     return packet_sha256_digest(packet)
 
 
-def _next_review_event_link(
-    conn: psycopg.Connection,
-    *,
-    run_id: UUID,
-    stage: str,
-    digest: str | None,
-    actor_id: UUID | None,
-    comment: str | None,
-) -> tuple[int, str, str]:
-    existing_rows = conn.execute(
+def _review_comment(approved: bool, comment: str | None) -> str:
+    if type(approved) is not bool or (comment is not None and not isinstance(comment, str)):
+        raise ValidationAppError("Provide a boolean decision and a text comment.")
+    return (comment or "").strip()
+
+
+def _require_binding(digest: str, version: int | None, content_hash: str | None) -> None:
+    if (
+        not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or type(version) is not int or version < 1
+        or not isinstance(content_hash, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", content_hash)
+    ):
+        raise ValidationAppError("Load the client preview and confirm its packet digest, version and hash.")
+
+
+def _review_events(conn, run_id) -> list[tuple]:
+    return conn.execute(
         """
-        SELECT stage, digest, actor_id, NULL, actor_type, actor_sid,
-               comment, created_at, prev_event_hash, event_hash, chain_seq
-        FROM report_review_events
-        WHERE run_id = %s
-        ORDER BY chain_seq ASC NULLS LAST, created_at ASC, id ASC;
-        """,
-        (str(run_id),),
+        SELECT e.stage, e.digest, e.actor_id, u.email, e.actor_type, e.actor_sid,
+               e.comment, e.created_at, e.prev_event_hash, e.event_hash,
+               e.client_version, e.client_content_hash, e.chain_seq
+        FROM report_review_events e LEFT JOIN users u ON u.id=e.actor_id
+        WHERE e.run_id=%s
+        ORDER BY e.chain_seq NULLS FIRST, e.created_at, e.id
+        """, (str(run_id),),
     ).fetchall()
-    chain_status = (
-        _verify_review_event_chain([r[:10] for r in existing_rows], str(run_id))
-        if existing_rows
-        else "unhashed"
-    )
-    if chain_status in {"broken", "unverified_missing_key"}:
-        raise ConflictAppError(
-            "Review event audit chain verification failed: signing key unavailable or chain tampered."
-        )
-    prev_seq = max((int(r[10] or 0) for r in existing_rows), default=0)
-    next_seq = max(prev_seq, len(existing_rows)) + 1
-    prev_hash = str(existing_rows[-1][9]) if (existing_rows and existing_rows[-1][9]) else "GENESIS"
-    key = resolve_packet_signing_key()
-    ev_hash = compute_review_event_hash(
-        prev_hash=prev_hash,
-        run_id=run_id,
-        stage=stage,
-        digest=digest,
-        actor_id=actor_id,
-        comment=comment,
-        key=key,
-    )
-    return next_seq, prev_hash, ev_hash
 
 
-def _verify_review_event_chain(ev_rows: list[tuple[Any, ...]], run_id: str) -> str:
-    """Verify hash-chain continuity and HMAC signatures across persisted review events."""
+def _bound_digest(digest: str, version: int, content_hash: str) -> str:
+    return json.dumps([digest, version, content_hash], separators=(",", ":"))
+
+
+def _verify_review_event_chain(ev_rows, run_id: str, *, unsigned_origin: bool = False) -> str:
+    """Check original links and versioned links authenticating the exact client revision."""
     key = resolve_packet_signing_key()
-    expected_prev = "GENESIS"
-    saw_hashed = False
-    saw_hmac = False
-    for e in ev_rows:
-        stage, digest, actor_id, _, _, _, comment, _, prev_hash, ev_hash = e
-        if not ev_hash:
-            if saw_hashed:
-                return "broken"
+    prev = "GENESIS"
+    signed = False
+    for row in ev_rows:
+        stage, digest, actor, _, _, _, comment, _, parent, event = row[:10]
+        if not event and prev == "GENESIS" and not any(row[10:]):
             continue
-        saw_hashed = True
-        if str(prev_hash or "") != expected_prev:
+        if not event or parent != prev:
             return "broken"
-        ev_hash_s = str(ev_hash)
-        if ev_hash_s.startswith("hmac-sha256:"):
-            if key is None:
-                return "unverified_missing_key"
-            saw_hmac = True
-            expected_hash = compute_review_event_hash(
-                prev_hash=expected_prev,
-                run_id=run_id,
-                stage=str(stage),
-                digest=digest,
-                actor_id=actor_id,
-                comment=comment,
-                key=key,
-            )
-        elif ev_hash_s.startswith("sha256:"):
-            if key is not None:
+        bound = event.startswith("v2:")
+        if bound:
+            if len(row) < 12 or not row[10] or not row[11]:
                 return "broken"
-            expected_hash = compute_review_event_hash(
-                prev_hash=expected_prev,
-                run_id=run_id,
-                stage=str(stage),
-                digest=digest,
-                actor_id=actor_id,
-                comment=comment,
-                key=None,
-            )
-        else:
+            digest = _bound_digest(digest, row[10], row[11])
+        elif prev.startswith("v2:"):
             return "broken"
-        if not hmac.compare_digest(ev_hash_s, expected_hash):
+        signature = event.removeprefix("v2:")
+        keyed = signature.startswith("hmac-sha256:")
+        if keyed and not key:
+            return "unverified_missing_key"
+        if not keyed and (signed or (key and not unsigned_origin)):
             return "broken"
-        expected_prev = ev_hash_s
-    if not saw_hashed:
+        expected = compute_review_event_hash(
+            prev_hash=prev, run_id=run_id, stage=stage, digest=digest,
+            actor_id=actor, comment=comment, key=key if keyed else None,
+        )
+        if not hmac.compare_digest(signature, expected):
+            return "broken"
+        signed = signed or keyed
+        prev = event
+    if prev == "GENESIS":
         return "unhashed"
-    return "verified_hmac_sha256" if saw_hmac else "verified_sha256_chain"
+    return "verified_hmac_sha256" if signed else "verified_sha256_chain"
+
+
+def _checked_events(conn, run_id, packet, mac):
+    try:
+        status = verify_packet_record(conn, run_id, packet, mac)
+    except ValueError as exc:
+        raise _fail_integrity(str(exc), reason_code="packet_verification_failed", run_id=run_id) from exc
+    rows = _review_events(conn, run_id)
+    chain = _verify_review_event_chain(rows, str(run_id), unsigned_origin=status == "digest_only_unkeyed")
+    digest = compute_packet_digest(packet)
+    if any(e[9] and e[1] != digest for e in rows):
+        raise ConflictAppError("Review history refers to a different frozen packet.")
+    if chain in {"broken", "unverified_missing_key"}:
+        raise ConflictAppError("Review event audit chain verification failed. Check the signing key and history.")
+    return rows
+
+
+def _require_event(rows, stage, digest, version, content_hash, actor_id):
+    if rows:
+        last = rows[-1]
+        if (last[0] == stage and last[1] == digest and last[2] == actor_id
+                and str(last[9]).startswith("v2:") and last[10:12] == (version, content_hash)):
+            return
+    raise ConflictAppError("Client review evidence is incomplete or stale. Resubmit for fresh review.")
+
+
+def _append_review_event(conn, rows, run_id, stage, digest, actor_id, version, content_hash, comment=None):
+    seq = max(len(rows), max((row[12] or 0 for row in rows), default=0)) + 1
+    prev = (rows[-1][9] if rows else None) or "GENESIS"
+    event = "v2:" + compute_review_event_hash(
+        prev_hash=prev, run_id=run_id, stage=stage,
+        digest=_bound_digest(digest, version, content_hash), actor_id=actor_id,
+        comment=comment, key=resolve_packet_signing_key(),
+    )
+    conn.execute(
+        """
+        INSERT INTO report_review_events (run_id, stage, digest, actor_id, actor_type, client_version,
+            client_content_hash, comment, chain_seq, prev_event_hash, event_hash)
+        VALUES (%s, %s, %s, %s, 'web_user', %s, %s, %s, %s, %s, %s)
+        """, (str(run_id), stage, digest, str(actor_id), version, content_hash, comment, seq, prev, event),
+    )
+    return event
+
+
+def _successor_receipt(approval, acknowledged):
+    original = compute_packet_digest({"original_approval": list(approval)})
+    return f"Successor of {original}" + (" (warnings acknowledged)" if acknowledged else "")
+
+
+def _check_release_evidence(events, run_id, approval, row, digest, live_hash):
+    version = row[0]
+    if not approval or approval[0] != digest:
+        raise ConflictAppError("Original approval is missing or stale.")
+    actors = row[9:12]
+    if None in actors or len(set(actors)) != 3:
+        raise ConflictAppError("Client release requires three distinct actors.")
+    for index, stage in enumerate(("released", "reviewed", "submitted")):
+        _require_event(events[:len(events) - index], stage, digest, version, live_hash, actors[2 - index])
+    if events[-1][6] in (_successor_receipt(approval, False), _successor_receipt(approval, True)):
+        return  # The signed release event references the preserved original approval.
+    if (approval[1], approval[2]) != (version, live_hash) or approval[3] != row[6]:
+        raise ConflictAppError("The approval does not match the released client revision.")
+
+
+def _requires_new_revision(row, events):
+    if not row or row[2] != CLIENT_RENDERER_VERSION:
+        return True
+    # Enabling signing requires a new decision on a previously unsigned revision.
+    return (row[6] is None and resolve_packet_signing_key() is not None and events
+            and str(events[-1][9]).startswith("v2:sha256:")
+            and events[-1][10:12] == (row[0], row[5]))
+
+
+def _render_version(packet, row):
+    disclosures = row[3].get("disclosures") if row and row[2] == CLIENT_RENDERER_VERSION else None
+    return render_client_report_artifact(packet, disclosures)
 
 
 class ReviewService:
@@ -253,8 +305,8 @@ class ReviewService:
         packet_digest: str,
         review_status: str,
     ) -> dict[str, Any]:
-        report_obj, live_md, live_hash = render_client_report_artifact(packet)
         latest = ReviewService._latest_client_version(conn, run_id)
+        report_obj, live_md, live_hash = _render_version(packet, latest)
         released = ReviewService._latest_released_client_version(conn, run_id)
         approval = conn.execute(
             "SELECT digest, client_version, client_content_hash, client_content_hmac FROM report_approvals WHERE run_id = %s;",
@@ -262,6 +314,7 @@ class ReviewService:
         ).fetchone()
         max_ver = ReviewService._max_client_version_number(conn, run_id)
 
+        events = _review_events(conn, run_id)
         integrity_ok = True
         status = "draft"
         client_ver = max_ver + 1
@@ -270,7 +323,7 @@ class ReviewService:
         if latest is not None:
             same_binding = (
                 str(latest[1]) == packet_digest
-                and str(latest[2]) == CLIENT_RENDERER_VERSION
+                and not _requires_new_revision(latest, events)
                 and str(latest[5]) == live_hash
             )
             if same_binding:
@@ -282,17 +335,17 @@ class ReviewService:
                         run_id=run_id,
                         packet_digest=packet_digest,
                         live_hash=live_hash,
-                        require_hmac=False,
+                        require_hmac=True,
                     )
                 except ConflictAppError:
                     integrity_ok = False
-            elif review_status == "released":
+            else:
                 status = "outdated"
-        elif review_status == "released":
+        elif review_status in {"submitted", "reviewed", "released"}:
             status = "unreviewed_legacy"
 
         released_matches = False
-        if released is not None and approval is not None:
+        if status == "released" and released is not None and approval is not None:
             try:
                 hmac_state = ReviewService._verify_client_row_integrity(
                     released,
@@ -301,25 +354,8 @@ class ReviewService:
                     live_hash=live_hash,
                     require_hmac=True,
                 )
-                app_ver = approval[1]
-                app_hash = approval[2]
-                app_hmac = approval[3]
-                if (
-                    hmac_state != "unverified_missing_key"
-                    and str(approval[0]) == packet_digest
-                    and app_ver is not None
-                    and int(app_ver) == int(released[0])
-                    and str(app_hash or "") == str(released[5])
-                ):
-                    verify_client_report_hmac(
-                        run_id,
-                        packet_digest,
-                        int(released[0]),
-                        str(released[5]),
-                        app_hmac,
-                        require_verified=True,
-                    )
-                    released_matches = True
+                _check_release_evidence(events, run_id, approval, released, packet_digest, live_hash)
+                released_matches = hmac_state != "unverified_missing_key"
             except (ConflictAppError, ValueError):
                 released_matches = False
 
@@ -335,6 +371,8 @@ class ReviewService:
             "submitted_by": str(active_row[9]) if active_row and active_row[9] else None,
             "reviewed_by": str(active_row[10]) if active_row and active_row[10] else None,
             "released_by": str(active_row[11]) if active_row and active_row[11] else None,
+            "resolutions": (latest[3].get("disclosures", {}) if latest
+                            and latest[2] == CLIENT_RENDERER_VERSION else {}),
             "report": report_obj,
             "content_md": live_md,
         }
@@ -399,7 +437,7 @@ class ReviewService:
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
                 """
-                SELECT r.id, c.management_mode
+                SELECT r.id, c.management_mode, r.review_packet, r.packet_hmac
                 FROM analysis_runs r
                 JOIN cases c ON c.id = r.case_id
                 WHERE r.thread_id = %s;
@@ -413,20 +451,7 @@ class ReviewService:
                 raise ForbiddenActionError(
                     "Web-managed cases require authenticated web reviewer/admin sign-off instead of local CLI SID."
                 )
-            ev_rows = conn.execute(
-                """
-                SELECT stage, digest, actor_id, NULL, actor_type, actor_sid,
-                       comment, created_at, prev_event_hash, event_hash
-                FROM report_review_events
-                WHERE run_id = %s
-                ORDER BY chain_seq ASC NULLS LAST, created_at ASC, id ASC;
-                """,
-                (str(run_id),),
-            ).fetchall()
-            if ev_rows and _verify_review_event_chain(ev_rows, str(run_id)) in {"broken", "unverified_missing_key"}:
-                raise ConflictAppError(
-                    "Review event audit chain verification failed: signing key unavailable or chain tampered."
-                )
+            _checked_events(conn, run_id, row[2], row[3])
         try:
             return self.repo.review_report(thread_id, digest)
         except ValueError as exc:
@@ -443,38 +468,20 @@ class ReviewService:
         packet: dict[str, Any],
         packet_digest: str,
         actor_id: UUID,
-        require_fresh: bool = False,
+        disclosures: dict[str, str] | None = None,
     ) -> tuple[int, str, str | None]:
-        report_obj, content_md, content_hash = render_client_report_artifact(packet)
         latest = ReviewService._latest_client_version(conn, run_id)
+        if disclosures is None and latest and latest[2] == CLIENT_RENDERER_VERSION:
+            disclosures = latest[3].get("disclosures")
+        if disclosures is not None and not isinstance(disclosures, dict):
+            raise ValidationAppError("Provide client disclosures keyed by the unresolved finding.")
+        try:
+            report_obj, content_md, content_hash = render_client_report_artifact(packet, disclosures)
+        except ValueError as exc:
+            raise ValidationAppError(str(exc)) from exc
+        if report_obj.unresolved_disclosures:
+            raise ConflictAppError("Explain each unresolved finding in the client preview before submission.")
         signing_key = resolve_packet_signing_key()
-        if (
-            not require_fresh
-            and latest is not None
-            and str(latest[1]) == packet_digest
-            and str(latest[2]) == CLIENT_RENDERER_VERSION
-            and str(latest[5]) == content_hash
-            and str(latest[7]) in {"draft", "submitted"}
-        ):
-            client_ver = int(latest[0])
-            c_hmac = (
-                compute_client_report_hmac(run_id, packet_digest, client_ver, content_hash, signing_key)
-                if signing_key is not None
-                else None
-            )
-            conn.execute(
-                """
-                UPDATE client_report_versions
-                SET status = 'submitted',
-                    submitted_by = %s,
-                    submitted_at = CURRENT_TIMESTAMP,
-                    content_hmac = %s
-                WHERE run_id = %s AND client_version = %s;
-                """,
-                (str(actor_id), c_hmac, str(run_id), client_ver),
-            )
-            return client_ver, content_hash, c_hmac
-
         if latest is not None and str(latest[7]) in {"draft", "submitted", "reviewed"}:
             conn.execute(
                 """
@@ -508,7 +515,7 @@ class ReviewService:
                 next_ver,
                 packet_digest,
                 CLIENT_RENDERER_VERSION,
-                json.dumps(report_obj.model_dump(mode="json")),
+                json.dumps({**report_obj.model_dump(mode="json"), "disclosures": disclosures or {}}),
                 content_md,
                 content_hash,
                 c_hmac,
@@ -529,56 +536,19 @@ class ReviewService:
         approved: bool,
         client_version: int | None,
         client_content_hash: str | None,
-        fallback_submitter_id: UUID | None = None,
+        events: list[tuple],
     ) -> tuple[int, str]:
-        report_obj, live_md, live_hash = render_client_report_artifact(packet)
-        if client_content_hash is not None and not hmac.compare_digest(client_content_hash, live_hash):
-            raise ConflictAppError(
-                "Client report preview changed or is out of date; reload preview before recording a review decision."
-            )
         latest = ReviewService._latest_client_version(conn, run_id)
-        signing_key = resolve_packet_signing_key()
         if latest is None:
-            if fallback_submitter_id is None:
-                raise ConflictAppError("No submitted client report version exists for review.")
-            if client_version is not None and client_version != 1:
-                raise ConflictAppError("Client report version mismatch against unrecorded legacy submission.")
-            client_ver = ReviewService._max_client_version_number(conn, run_id) + 1
-            c_hmac = (
-                compute_client_report_hmac(run_id, packet_digest, client_ver, live_hash, signing_key)
-                if signing_key is not None
-                else None
-            )
-            new_stage = "reviewed" if approved else "changes_requested"
-            conn.execute(
-                """
-                INSERT INTO client_report_versions (
-                    run_id, client_version, packet_digest, renderer_version,
-                    model_payload, content_md, content_hash, content_hmac,
-                    status, created_by, submitted_by, submitted_at, reviewed_by, reviewed_at
-                ) VALUES (
-                    %s, %s, %s, %s,
-                    %s::jsonb, %s, %s, %s,
-                    %s, %s, %s, CURRENT_TIMESTAMP, %s, CURRENT_TIMESTAMP
-                );
-                """,
-                (
-                    str(run_id),
-                    client_ver,
-                    packet_digest,
-                    CLIENT_RENDERER_VERSION,
-                    json.dumps(report_obj.model_dump(mode="json")),
-                    live_md,
-                    live_hash,
-                    c_hmac,
-                    new_stage,
-                    str(fallback_submitter_id),
-                    str(fallback_submitter_id),
-                    str(actor_id),
-                ),
-            )
-            return client_ver, live_hash
-
+            raise ConflictAppError("Submit a client version before review.")
+        report, _, live_hash = _render_version(packet, latest)
+        if approved:
+            _require_binding(packet_digest, client_version, client_content_hash)
+            if report.unresolved_disclosures:
+                raise ConflictAppError("Material disclosures remain unresolved.")
+        if client_content_hash is not None and client_content_hash != live_hash:
+            raise ConflictAppError("Client preview changed. Reload before review.")
+        _require_event(events, "submitted", packet_digest, latest[0], live_hash, latest[9])
         client_ver = int(latest[0])
         if client_version is not None and client_version != client_ver:
             raise ConflictAppError("Client report version mismatch; reload preview before reviewing.")
@@ -617,13 +587,13 @@ class ReviewService:
         actor_id: UUID,
         client_version: int | None,
         client_content_hash: str | None,
+        events: list[tuple],
     ) -> tuple[int, str, str | None]:
-        _, _, live_hash = render_client_report_artifact(packet)
-        if client_content_hash is not None and not hmac.compare_digest(client_content_hash, live_hash):
-            raise ConflictAppError(
-                "Client report preview changed or is out of date; reload preview before releasing."
-            )
+        _require_binding(packet_digest, client_version, client_content_hash)
         latest = ReviewService._latest_client_version(conn, run_id)
+        report, _, live_hash = _render_version(packet, latest)
+        if report.unresolved_disclosures or client_content_hash != live_hash:
+            raise ConflictAppError("Resolve disclosures and reload the client preview before release.")
         if latest is None or str(latest[7]) != "reviewed":
             raise ConflictAppError(
                 "Release blocked: client report deliverable has not been reviewed for the current version."
@@ -631,6 +601,8 @@ class ReviewService:
         client_ver = int(latest[0])
         if client_version is not None and client_version != client_ver:
             raise ConflictAppError("Client report version mismatch; reload preview before releasing.")
+        _require_event(events, "reviewed", packet_digest, client_ver, live_hash, latest[10])
+        _require_event(events[:-1], "submitted", packet_digest, client_ver, live_hash, latest[9])
         if latest[10] is None:
             raise ConflictAppError("Release requires a recorded client report reviewer sign-off.")
         for uid_val in (latest[8], latest[9], latest[10]):
@@ -669,6 +641,18 @@ class ReviewService:
         )
         return client_ver, live_hash, client_hmac
 
+    def _check_review_retry(self, events, latest, packet, run_id, digest, client_version,
+                            client_content_hash, actor, clean_comment):
+        _require_binding(digest, client_version, client_content_hash)
+        _require_event(events, "reviewed", digest, client_version, client_content_hash, actor.user_id)
+        _require_event(events[:-1], "submitted", digest, latest[0], latest[5], latest[9])
+        if (latest[0] != client_version or latest[10] != actor.user_id
+                or (events[-1][6] or "") != (clean_comment or "")):
+            raise ConflictAppError("Review retry differs from the recorded decision.")
+        self._verify_client_row_integrity(
+            latest, run_id=run_id, packet_digest=digest, live_hash=_render_version(packet, latest)[2],
+        )
+
     def _enrich_review_metadata(self, packet: dict[str, Any]) -> dict[str, Any]:
         run_id = packet.get("run_id")
         if not run_id:
@@ -679,17 +663,7 @@ class ReviewService:
                 "SELECT review_status, review_comment FROM analysis_runs WHERE id = %s;",
                 (str(run_id),),
             ).fetchone()
-            ev_rows = conn.execute(
-                """
-                SELECT e.stage, e.digest, e.actor_id, u.email, e.actor_type, e.actor_sid,
-                       e.comment, e.created_at, e.prev_event_hash, e.event_hash
-                FROM report_review_events e
-                LEFT JOIN users u ON u.id = e.actor_id
-                WHERE e.run_id = %s
-                ORDER BY e.chain_seq ASC NULLS LAST, e.created_at ASC, e.id ASC;
-                """,
-                (str(run_id),),
-            ).fetchall()
+            ev_rows = _review_events(conn, run_uuid)
             review_status = str(row[0]) if row else "draft"
             if packet.get("release_status") == "approved" and review_status != "released":
                 review_status = "released"
@@ -699,13 +673,13 @@ class ReviewService:
                     conn,
                     run_id=run_uuid,
                     packet=packet,
-                    packet_digest=compute_packet_digest(packet),
+                    packet_digest=packet["digest"],
                     review_status=review_status,
                 )
                 client_meta = {
                     k: v
                     for k, v in described.items()
-                    if k not in {"report", "content_md"}
+                    if k not in {"report", "content_md", "resolutions"}
                 }
             except ValueError:
                 client_meta = None
@@ -720,10 +694,14 @@ class ReviewService:
                 "comment": e[6],
                 "created_at": e[7].isoformat(),
                 "event_hash": e[9],
+                "client_version": e[10],
+                "client_content_hash": e[11],
             }
             for e in ev_rows
         ]
-        chain_status = _verify_review_event_chain(ev_rows, str(run_id))
+        chain_status = _verify_review_event_chain(
+            ev_rows, str(run_id), unsigned_origin=packet.get("signature_status") == "digest_only_unkeyed"
+        )
         if chain_status == "broken":
             raise _fail_integrity(
                 "Review event audit chain verification failed (possible DB tampering).",
@@ -743,6 +721,7 @@ class ReviewService:
 
     def submit_for_review(
         self, actor: ActorContext, run_id: UUID, *, expected_digest: str | None = None,
+        disclosures: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Analyst submits a completed frozen draft snapshot to reviewer queue."""
         case_id = self.authz.resolve_case_id_for_run(run_id)
@@ -769,31 +748,32 @@ class ReviewService:
             ).fetchone()
             is_owner = row[6] is not None and UUID(str(row[6])) == actor.user_id
             m_role = str(m_live[0]) if m_live else None
-            if (not is_owner and m_role is None) or m_role in {"reviewer", "release_admin"}:
+            if not (m_role == "analyst" or (is_owner and m_role is None)):
                 raise ForbiddenActionError("Submitter case permission is no longer valid.")
             if row[5] == "archived":
                 raise ConflictAppError("Restore the case before submitting a report.")
             if str(row[0]) != "completed" or not row[2]:
                 raise ConflictAppError("Only completed runs with a frozen report packet can be submitted.")
-            if str(row[1]) not in {"draft", "changes_requested"}:
+            current = self._latest_client_version(conn, run_id)
+            needs_resubmission = row[1] in {"submitted", "reviewed"} and (
+                _requires_new_revision(current, _review_events(conn, run_id))
+            )
+            if str(row[1]) not in {"draft", "changes_requested"} and not needs_resubmission:
                 raise ConflictAppError(f"Cannot submit report from review_status={row[1]!r}.")
             digest = compute_packet_digest(row[2])
             if expected_digest is not None and expected_digest != digest:
                 raise ConflictAppError("Packet changed. Reload and inspect the report before submitting.")
-            try:
-                verify_stored_packet_hmac(run_id, digest, row[4], require_verified=True)
-            except ValueError as exc:
-                raise ConflictAppError(str(exc)) from exc
+            events = _checked_events(conn, run_id, row[2], row[4])
             client_ver, client_hash, _ = self._upsert_submitted_client_version(
                 conn,
                 run_id=run_id,
                 packet=row[2],
                 packet_digest=digest,
                 actor_id=actor.user_id,
-                require_fresh=(str(row[1]) == "changes_requested"),
+                disclosures=disclosures,
             )
-            chain_seq, prev_hash, ev_hash = _next_review_event_link(
-                conn, run_id=run_id, stage="submitted", digest=digest, actor_id=actor.user_id, comment=None
+            ev_hash = _append_review_event(
+                conn, events, run_id, "submitted", digest, actor.user_id, client_ver, client_hash, None
             )
             conn.execute(
                 """
@@ -802,15 +782,6 @@ class ReviewService:
                 WHERE id = %s;
                 """,
                 (str(actor.user_id), str(run_id)),
-            )
-            conn.execute(
-                """
-                INSERT INTO report_review_events (
-                    run_id, stage, digest, client_version, client_content_hash,
-                    chain_seq, prev_event_hash, event_hash, actor_id, actor_type
-                ) VALUES (%s, 'submitted', %s, %s, %s, %s, %s, %s, %s, 'web_user');
-                """,
-                (str(run_id), digest, client_ver, client_hash, chain_seq, prev_hash, ev_hash, str(actor.user_id)),
             )
             conn.execute(
                 """
@@ -847,7 +818,7 @@ class ReviewService:
         """Reviewer approves ('reviewed') or returns ('changes_requested') exact digest."""
         case_id = self.authz.resolve_case_id_for_run(run_id)
         self.authz.require_can_review_report(actor, case_id)
-        clean_comment = (comment or "").strip()
+        clean_comment = _review_comment(approved, comment)
         if len(clean_comment) > MAX_REVIEW_COMMENT_LEN:
             raise ValidationAppError(
                 f"Review comment must be at most {MAX_REVIEW_COMMENT_LEN} characters.",
@@ -891,15 +862,19 @@ class ReviewService:
                 raise ForbiddenActionError("Maker-checker policy: case owner cannot review their own case.")
             if submitted_by is not None and UUID(str(submitted_by)) == actor.user_id:
                 raise ForbiddenActionError("Maker-checker policy: report submitter cannot review their own submission.")
-            if str(row[1]) != "submitted":
+            if str(row[1]) != "submitted" and not (approved and row[1] == "reviewed"):
                 raise ConflictAppError(f"Review requires submitted status (current: {row[1]!r}).")
             live_digest = compute_packet_digest(row[2])
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: viewed report differs from frozen snapshot.")
-            try:
-                verify_stored_packet_hmac(run_id, live_digest, stored_hmac, require_verified=True)
-            except ValueError as exc:
-                raise ConflictAppError(str(exc)) from exc
+            events = _checked_events(conn, run_id, row[2], stored_hmac)
+
+            latest = self._latest_client_version(conn, run_id)
+            if approved and latest and latest[7] == "reviewed":
+                self._check_review_retry(events, latest, row[2], run_id, digest,
+                                         client_version, client_content_hash, actor, clean_comment)
+                conn.commit()
+                return self.get_frozen_packet(str(row[3]), actor=actor)
 
             client_ver, client_hash = self._advance_client_review(
                 conn,
@@ -910,16 +885,11 @@ class ReviewService:
                 approved=approved,
                 client_version=client_version,
                 client_content_hash=client_content_hash,
-                fallback_submitter_id=UUID(str(submitted_by)) if submitted_by is not None else None,
+                events=events,
             )
             new_stage = "reviewed" if approved else "changes_requested"
-            chain_seq, prev_hash, ev_hash = _next_review_event_link(
-                conn,
-                run_id=run_id,
-                stage=new_stage,
-                digest=live_digest,
-                actor_id=actor.user_id,
-                comment=clean_comment or None,
+            ev_hash = _append_review_event(
+                conn, events, run_id, new_stage, live_digest, actor.user_id, client_ver, client_hash, clean_comment or None
             )
             conn.execute(
                 """
@@ -929,26 +899,6 @@ class ReviewService:
                 WHERE id = %s;
                 """,
                 (new_stage, str(actor.user_id), clean_comment or None, str(run_id)),
-            )
-            conn.execute(
-                """
-                INSERT INTO report_review_events (
-                    run_id, stage, digest, client_version, client_content_hash,
-                    chain_seq, prev_event_hash, event_hash, actor_id, actor_type, comment
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'web_user', %s);
-                """,
-                (
-                    str(run_id),
-                    new_stage,
-                    live_digest,
-                    client_ver,
-                    client_hash,
-                    chain_seq,
-                    prev_hash,
-                    ev_hash,
-                    str(actor.user_id),
-                    clean_comment or None,
-                ),
             )
             conn.execute(
                 """
@@ -1030,10 +980,7 @@ class ReviewService:
             live_digest = compute_packet_digest(packet)
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: release must target the exact reviewed digest.")
-            try:
-                verify_stored_packet_hmac(run_id, live_digest, stored_hmac, require_verified=True)
-            except ValueError as exc:
-                raise ConflictAppError(str(exc)) from exc
+            events = _checked_events(conn, run_id, row[2], stored_hmac)
 
             verdict = str(packet.get("audit_verdict") or "").lower()
             if verdict not in {"pass", "warn"}:
@@ -1041,21 +988,18 @@ class ReviewService:
                     f"Release blocked: audit_verdict={verdict!r} is incomplete or failed."
                 )
 
+            _require_binding(digest, client_version, client_content_hash)
             cur_stage = str(row[1])
             if cur_stage == "released":
-                existing_app = conn.execute(
-                    "SELECT digest, client_version, client_content_hash FROM report_approvals WHERE run_id = %s;",
-                    (str(run_id),),
-                ).fetchone()
-                if (
-                    existing_app
-                    and existing_app[0] == live_digest
-                    and (client_version is None or existing_app[1] == client_version)
-                    and (client_content_hash is None or existing_app[2] == client_content_hash)
-                ):
-                    already_released_tid = thread_id
-                else:
-                    raise ConflictAppError("Run was already released under a different state.")
+                _require_event(events, "released", live_digest, client_version, client_content_hash, actor.user_id)
+                if verdict == "warn" and acknowledge_warnings is not True:
+                    raise ValidationAppError("Acknowledge audit warnings to release.")
+                status = self._describe_client_status(
+                    conn, run_id=run_id, packet=packet, packet_digest=digest, review_status="released",
+                )
+                if not status["can_download"]:
+                    raise ConflictAppError("Client revision requires fresh approval.")
+                already_released_tid = thread_id
             elif cur_stage != "reviewed":
                 raise ConflictAppError(f"Release requires reviewed status (current: {cur_stage!r}).")
             elif reviewed_by is None:
@@ -1063,7 +1007,7 @@ class ReviewService:
 
             if already_released_tid is None:
                 findings = packet.get("audit_findings") or []
-                if verdict == "warn" and not acknowledge_warnings:
+                if verdict == "warn" and acknowledge_warnings is not True:
                     raise ValidationAppError(
                         "Audit verdict is WARN; review audit findings and confirm acknowledgement before releasing.",
                         field_errors={"acknowledge_warnings": "Acknowledge audit warnings to release."},
@@ -1071,6 +1015,7 @@ class ReviewService:
 
                 client_ver, client_hash, client_hmac = self._finalize_client_release(
                     conn,
+                    events=events,
                     run_id=run_id,
                     packet=packet,
                     packet_digest=live_digest,
@@ -1079,13 +1024,8 @@ class ReviewService:
                     client_content_hash=client_content_hash,
                 )
                 rel_comment = f"Warnings acknowledged ({len(findings)} findings)" if verdict == "warn" else None
-                chain_seq, prev_hash, ev_hash = _next_review_event_link(
-                    conn,
-                    run_id=run_id,
-                    stage="released",
-                    digest=live_digest,
-                    actor_id=actor.user_id,
-                    comment=rel_comment,
+                ev_hash = _append_review_event(
+                    conn, events, run_id, "released", live_digest, actor.user_id, client_ver, client_hash, rel_comment
                 )
                 conn.execute(
                     """
@@ -1112,25 +1052,6 @@ class ReviewService:
                         client_hmac,
                         f"web:{actor.user_id}",
                         str(actor.user_id),
-                    ),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO report_review_events (
-                        run_id, stage, digest, client_version, client_content_hash,
-                        chain_seq, prev_event_hash, event_hash, actor_id, actor_type, comment
-                    ) VALUES (%s, 'released', %s, %s, %s, %s, %s, %s, %s, 'web_user', %s);
-                    """,
-                    (
-                        str(run_id),
-                        live_digest,
-                        client_ver,
-                        client_hash,
-                        chain_seq,
-                        prev_hash,
-                        ev_hash,
-                        str(actor.user_id),
-                        rel_comment,
                     ),
                 )
                 conn.execute(
@@ -1164,7 +1085,7 @@ class ReviewService:
         with psycopg.connect(self.repo.db_url, connect_timeout=5) as conn:
             row = conn.execute(
                 """
-                SELECT r.status, r.review_status, r.review_packet, r.thread_id
+                SELECT r.status, r.review_status, r.review_packet, r.thread_id, r.packet_hmac
                 FROM analysis_runs r
                 WHERE r.id = %s;
                 """,
@@ -1172,19 +1093,7 @@ class ReviewService:
             ).fetchone()
             if row is None or not row[2]:
                 raise RunNotFoundError("Frozen review packet not found.")
-            ev_rows = conn.execute(
-                """
-                SELECT stage, digest, actor_id, NULL, actor_type, actor_sid,
-                       comment, created_at, prev_event_hash, event_hash
-                FROM report_review_events
-                WHERE run_id = %s
-                ORDER BY chain_seq ASC NULLS LAST, created_at ASC, id ASC;
-                """,
-                (str(run_id),),
-            ).fetchall()
-            chain_status = _verify_review_event_chain(ev_rows, str(run_id)) if ev_rows else "unhashed"
-            if chain_status == "broken":
-                raise ConflictAppError("Review event audit chain verification failed.")
+            _checked_events(conn, run_id, row[2], row[4])
             packet = row[2]
             digest = compute_packet_digest(packet)
             described = self._describe_client_status(
@@ -1204,6 +1113,7 @@ class ReviewService:
             "content_hash": described["content_hash"],
             "content_md": described["content_md"],
             "status": described["status"],
+            "resolutions": described["resolutions"],
             "integrity_ok": described["integrity_ok"],
             "needs_client_review": described["needs_client_review"],
             "can_download": described["can_download"],
@@ -1221,6 +1131,7 @@ class ReviewService:
         run_id: UUID,
         *,
         expected_digest: str | None = None,
+        disclosures: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Submit a successor client report artifact on a historically released packet without mutating the packet."""
         case_id = self.authz.resolve_case_id_for_run(run_id)
@@ -1250,7 +1161,7 @@ class ReviewService:
             ).fetchone()
             is_owner = row[5] is not None and UUID(str(row[5])) == actor.user_id
             m_role = str(m_live[0]) if m_live else None
-            if (not is_owner and m_role is None) or m_role in {"reviewer", "release_admin"}:
+            if not (m_role == "analyst" or (is_owner and m_role is None)):
                 raise ForbiddenActionError("Submitter case permission is no longer valid.")
             if row[4] == "archived":
                 raise ConflictAppError("Restore the case before submitting a client report version.")
@@ -1259,16 +1170,15 @@ class ReviewService:
             digest = compute_packet_digest(row[2])
             if expected_digest is not None and expected_digest != digest:
                 raise ConflictAppError("Packet digest mismatch; reload report before submitting client version.")
-            if row[3]:
-                try:
-                    verify_stored_packet_hmac(run_id, digest, row[3], require_verified=True)
-                except ValueError as exc:
-                    raise ConflictAppError(str(exc)) from exc
+            events = _checked_events(conn, run_id, row[2], row[3])
+            latest = self._latest_client_version(conn, run_id)
+            if latest and not _requires_new_revision(latest, events) and latest[7] in {"submitted", "reviewed", "released"}:
+                raise ConflictAppError("This client revision is already in review or released.")
             approval = conn.execute(
                 "SELECT digest FROM report_approvals WHERE run_id = %s;",
                 (str(run_id),),
             ).fetchone()
-            if approval is not None and approval[0] != digest:
+            if approval is None or approval[0] != digest:
                 raise ConflictAppError("Packet approval digest mismatch.")
             client_ver, client_hash, _ = self._upsert_submitted_client_version(
                 conn,
@@ -1276,7 +1186,11 @@ class ReviewService:
                 packet=row[2],
                 packet_digest=digest,
                 actor_id=actor.user_id,
-                require_fresh=True,
+                disclosures=disclosures,
+            )
+            _append_review_event(
+                conn, events, run_id, "submitted", digest,
+                actor.user_id, client_ver, client_hash, None,
             )
             conn.execute(
                 """
@@ -1312,7 +1226,7 @@ class ReviewService:
         """Reviewer approves or rejects a successor client report version on a released packet."""
         case_id = self.authz.resolve_case_id_for_run(run_id)
         self.authz.require_can_review_report(actor, case_id)
-        clean_comment = (comment or "").strip()
+        clean_comment = _review_comment(approved, comment)
         if len(clean_comment) > MAX_REVIEW_COMMENT_LEN:
             raise ValidationAppError(
                 f"Review comment must be at most {MAX_REVIEW_COMMENT_LEN} characters.",
@@ -1357,11 +1271,14 @@ class ReviewService:
             live_digest = compute_packet_digest(row[2])
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: viewed report differs from frozen snapshot.")
-            if row[4]:
-                try:
-                    verify_stored_packet_hmac(run_id, live_digest, row[4], require_verified=True)
-                except ValueError as exc:
-                    raise ConflictAppError(str(exc)) from exc
+            events = _checked_events(conn, run_id, row[2], row[4])
+
+            latest = self._latest_client_version(conn, run_id)
+            if approved and latest and latest[7] == "reviewed":
+                self._check_review_retry(events, latest, row[2], run_id, digest,
+                                         client_version, client_content_hash, actor, clean_comment)
+                conn.commit()
+                return self.get_client_report_preview(actor, run_id)
 
             client_ver, client_hash = self._advance_client_review(
                 conn,
@@ -1372,7 +1289,11 @@ class ReviewService:
                 approved=approved,
                 client_version=client_version,
                 client_content_hash=client_content_hash,
-                fallback_submitter_id=None,
+                events=events,
+            )
+            _append_review_event(
+                conn, events, run_id, "reviewed" if approved else "changes_requested", live_digest,
+                actor.user_id, client_ver, client_hash, clean_comment or None,
             )
             action = "client_report_reviewed" if approved else "client_report_changes_requested"
             conn.execute(
@@ -1445,22 +1366,31 @@ class ReviewService:
             live_digest = compute_packet_digest(packet)
             if live_digest != digest:
                 raise ConflictAppError("Digest mismatch: release must target the exact packet digest.")
-            if row[4]:
-                try:
-                    verify_stored_packet_hmac(run_id, live_digest, row[4], require_verified=True)
-                except ValueError as exc:
-                    raise ConflictAppError(str(exc)) from exc
+            events = _checked_events(conn, run_id, row[2], row[4])
             verdict = str(packet.get("audit_verdict") or "").lower()
             if verdict not in {"pass", "warn"}:
                 raise ConflictAppError(f"Release blocked: audit_verdict={verdict!r} is incomplete or failed.")
-            if verdict == "warn" and not acknowledge_warnings:
+            if verdict == "warn" and acknowledge_warnings is not True:
                 raise ValidationAppError(
                     "Audit verdict is WARN; confirm warning acknowledgement before releasing client deliverable.",
                     field_errors={"acknowledge_warnings": "Acknowledge audit warnings to release."},
                 )
 
+            _require_binding(digest, client_version, client_content_hash)
+            latest = self._latest_client_version(conn, run_id)
+            if latest and latest[7] == "released":
+                _require_event(events, "released", digest, client_version, client_content_hash, actor.user_id)
+                status = self._describe_client_status(
+                    conn, run_id=run_id, packet=packet, packet_digest=digest, review_status="released",
+                )
+                if not status["can_download"]:
+                    raise ConflictAppError("Client revision requires fresh approval.")
+                conn.commit()
+                return self.get_client_report_preview(actor, run_id)
+
             client_ver, client_hash, client_hmac = self._finalize_client_release(
                 conn,
+                events=events,
                 run_id=run_id,
                 packet=packet,
                 packet_digest=live_digest,
@@ -1468,40 +1398,18 @@ class ReviewService:
                 client_version=client_version,
                 client_content_hash=client_content_hash,
             )
-            existing_app = conn.execute(
-                "SELECT digest FROM report_approvals WHERE run_id = %s FOR UPDATE;",
-                (str(run_id),),
+            original = conn.execute(
+                """SELECT digest, client_version, client_content_hash, client_content_hmac
+                   FROM report_approvals WHERE run_id=%s FOR SHARE""", (str(run_id),),
             ).fetchone()
-            if existing_app is None:
-                conn.execute(
-                    """
-                    INSERT INTO report_approvals (
-                        run_id, digest, packet_hmac, client_version, client_content_hash, client_content_hmac,
-                        reviewer_sid, actor_id, actor_type
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'web_user');
-                    """,
-                    (
-                        str(run_id),
-                        live_digest,
-                        row[4],
-                        client_ver,
-                        client_hash,
-                        client_hmac,
-                        f"web:{actor.user_id}",
-                        str(actor.user_id),
-                    ),
-                )
-            else:
-                if existing_app[0] != live_digest:
-                    raise ConflictAppError("Existing approval digest does not match packet digest.")
-                conn.execute(
-                    """
-                    UPDATE report_approvals
-                    SET client_version = %s, client_content_hash = %s, client_content_hmac = %s
-                    WHERE run_id = %s;
-                    """,
-                    (client_ver, client_hash, client_hmac, str(run_id)),
-                )
+            if not original or original[0] != live_digest:
+                raise ConflictAppError("Original approval is missing or differs from the frozen packet.")
+            # A successor signs its own release event and retains the original approval.
+            comment = _successor_receipt(original, verdict == "warn")
+            _append_review_event(
+                conn, events, run_id, "released", live_digest,
+                actor.user_id, client_ver, client_hash, comment,
+            )
             conn.execute(
                 """
                 INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, detail)
@@ -1523,7 +1431,7 @@ class ReviewService:
             conn.commit()
         return self.get_client_report_preview(actor, run_id)
 
-    def download_client_report(self, actor: ActorContext, run_id: UUID) -> dict[str, Any]:
+    def download_client_report(self, actor: ActorContext, run_id: UUID, *, client_version: int | None = None) -> dict[str, Any]:
         """Deliver verified released client Markdown strictly to authorized release_admin."""
         actor.ensure_active()
         if not actor.can_release_report:
@@ -1560,30 +1468,7 @@ class ReviewService:
 
             packet = row[2]
             live_digest = compute_packet_digest(packet)
-            if row[3]:
-                try:
-                    verify_stored_packet_hmac(run_id, live_digest, row[3], require_verified=True)
-                except ValueError as exc:
-                    raise _fail_integrity(
-                        str(exc),
-                        reason_code="packet_hmac_failed",
-                        run_id=run_id,
-                        digest=live_digest,
-                    ) from exc
-
-            ev_rows = conn.execute(
-                """
-                SELECT stage, digest, actor_id, NULL, actor_type, actor_sid,
-                       comment, created_at, prev_event_hash, event_hash
-                FROM report_review_events
-                WHERE run_id = %s
-                ORDER BY chain_seq ASC NULLS LAST, created_at ASC, id ASC;
-                """,
-                (str(run_id),),
-            ).fetchall()
-            chain_status = _verify_review_event_chain(ev_rows, str(run_id)) if ev_rows else "unhashed"
-            if chain_status in {"broken", "unverified_missing_key"}:
-                raise ConflictAppError("Review event audit chain verification failed.")
+            events = _checked_events(conn, run_id, packet, row[3])
 
             approval = conn.execute(
                 "SELECT digest, client_version, client_content_hash, client_content_hmac FROM report_approvals WHERE run_id = %s;",
@@ -1598,7 +1483,11 @@ class ReviewService:
                     "No approved client report deliverable version exists for this packet; submit and review a client version first."
                 )
 
-            report_obj, _, live_hash = render_client_report_artifact(packet)
+            if type(client_version) is not int or released_crv[0] != client_version:
+                raise ConflictAppError("Open the report screen to download the approved client revision.")
+            report_obj, _, live_hash = _render_version(packet, released_crv)
+            if report_obj.unresolved_disclosures:
+                raise ConflictAppError("Client report has unresolved material warnings.")
             self._verify_client_row_integrity(
                 released_crv,
                 run_id=run_id,
@@ -1607,30 +1496,10 @@ class ReviewService:
                 require_hmac=True,
             )
 
-            sub_uid = released_crv[9]
-            rev_uid = released_crv[10]
-            rel_uid = released_crv[11]
-            if rev_uid is None or rel_uid is None:
-                raise ConflictAppError("Client report deliverable is missing required reviewer/releaser approvals.")
-            if UUID(str(rev_uid)) == UUID(str(rel_uid)):
-                raise ConflictAppError("Client report maker-checker verification failed (reviewer matches releaser).")
-            if sub_uid is not None and UUID(str(sub_uid)) == UUID(str(rev_uid)):
-                raise ConflictAppError("Client report maker-checker verification failed (submitter matches reviewer).")
-
+            if actor.user_id in released_crv[8:11]:
+                raise ForbiddenActionError("The submitter and reviewer cannot distribute this revision.")
+            _check_release_evidence(events, run_id, approval, released_crv, live_digest, live_hash)
             c_ver = int(released_crv[0])
-            if approval[1] != c_ver or str(approval[2] or "") != live_hash:
-                raise ConflictAppError("Approved client report version or byte hash mismatch; fresh client review required.")
-            try:
-                verify_client_report_hmac(
-                    run_id,
-                    live_digest,
-                    c_ver,
-                    live_hash,
-                    approval[3],
-                    require_verified=True,
-                )
-            except ValueError as exc:
-                raise ConflictAppError(str(exc)) from exc
 
             conn.execute(
                 """

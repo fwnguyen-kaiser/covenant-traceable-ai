@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def _resolve_required_secret_key() -> str:
     if not raw or raw_hash in _INSECURE_SECRET_SHA256 or len(raw) < 32:
         raise ImproperlyConfigured(
             "DJANGO_SECRET_KEY must be set to a strong non-placeholder secret (at least 32 chars; "
-            "run 'python web/manage.py generate_local_secrets' to mint 64-char keys) "
+            "run 'python web/manage.py generate_local_secrets --write-env' for a missing key) "
             "in the environment or workspace .env."
         )
     return raw
@@ -132,7 +133,25 @@ X_FRAME_OPTIONS = "DENY"
 DATA_UPLOAD_MAX_MEMORY_SIZE = 512 * 1024
 
 if PUBLIC_TLS_ENABLED:
+    public_host = (_read_env_var("COVENANT_PUBLIC_HOST") or "").strip().lower()
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(public_host) > 253 or not re.fullmatch(rf"{label}(?:\.{label})+", public_host):
+        raise ImproperlyConfigured("Set COVENANT_PUBLIC_HOST to the exact DNS name served by HTTPS.")
+    if DEBUG:
+        raise ImproperlyConfigured("Public HTTPS requires DJANGO_DEBUG=0.")
+    if len(SECRET_KEY) < 50 or len(set(SECRET_KEY)) < 5 or SECRET_KEY.startswith("django-insecure-"):
+        raise ImproperlyConfigured("Public HTTPS requires a strong, separately provisioned DJANGO_SECRET_KEY.")
+    ALLOWED_HOSTS = [public_host]
     SECURE_SSL_REDIRECT = True
-    SECURE_HSTS_SECONDS = 31536000
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    try:
+        SECURE_HSTS_SECONDS = int(_read_env_var("COVENANT_HSTS_SECONDS") or "300")
+    except ValueError as exc:
+        raise ImproperlyConfigured("COVENANT_HSTS_SECONDS must be an integer.") from exc
+    if not 1 <= SECURE_HSTS_SECONDS <= 63072000:
+        raise ImproperlyConfigured("COVENANT_HSTS_SECONDS must be between 1 and 63072000.")
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = (_read_env_var("COVENANT_HSTS_SUBDOMAINS") or "0") == "1"
+    SECURE_HSTS_PRELOAD = (_read_env_var("COVENANT_HSTS_PRELOAD") or "0") == "1"
+    if SECURE_HSTS_PRELOAD and (SECURE_HSTS_SECONDS < 31536000 or not SECURE_HSTS_INCLUDE_SUBDOMAINS):
+        raise ImproperlyConfigured("HSTS preload requires a year or more and coverage of all subdomains.")
+    if (_read_env_var("COVENANT_TRUST_HTTPS_PROXY") or "0") == "1":
+        SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

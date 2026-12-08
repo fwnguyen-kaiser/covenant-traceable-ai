@@ -46,6 +46,9 @@ class _SyntheticEvalGeminiWrapper:
         task_name: str,
         trace_id: str | None = None,
     ) -> T:
+        from covenant_ai.llm.client import require_synthetic_eval_client
+
+        require_synthetic_eval_client(self)
         try:
             return self._gemini.generate_structured(
                 prompt=prompt,
@@ -159,4 +162,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from covenant_ai.eval.live_probe import main as run
+
+    raise SystemExit(run())

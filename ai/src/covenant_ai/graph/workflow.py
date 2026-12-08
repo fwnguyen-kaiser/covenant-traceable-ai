@@ -43,43 +43,73 @@ class CaseGraph:
     """Guard new inputs before LangGraph writes its first checkpoint on an existing thread."""
 
     def __init__(self, graph: CompiledStateGraph):
-        self.graph = graph
+        self._graph = graph
 
-    def __getattr__(self, name):
-        return getattr(self.graph, name)
+    def get_state(self, config, **kwargs):
+        with suppress_external_tracing():
+            return self._graph.get_state(strip_config_callbacks(config), **kwargs)
+
+    async def aget_state(self, config, **kwargs):
+        with suppress_external_tracing():
+            return await self._graph.aget_state(strip_config_callbacks(config), **kwargs)
+
+    def update_state(self, config, values, **kwargs):
+        with suppress_external_tracing():
+            return self._graph.update_state(strip_config_callbacks(config), values, **kwargs)
 
     def _check_start(self, value, config):
-        if value is not None and not isinstance(value, Command) and self.graph.get_state(config).created_at:
+        if value is not None and not isinstance(value, Command) and self._graph.get_state(config).created_at:
             raise ValueError("Thread already exists. Resume the saved case or use a new thread.")
 
     def invoke(self, input, config=None, **kwargs):
         safe_cfg = strip_config_callbacks(config)
         with suppress_external_tracing():
             self._check_start(input, safe_cfg)
-            return self.graph.invoke(input, safe_cfg, **kwargs)
+            return self._graph.invoke(input, safe_cfg, **kwargs)
 
     def stream(self, input, config=None, **kwargs):
         safe_cfg = strip_config_callbacks(config)
         with suppress_external_tracing():
             self._check_start(input, safe_cfg)
-            yield from self.graph.stream(input, safe_cfg, **kwargs)
+            stream = self._graph.stream(input, safe_cfg, **kwargs)
+        try:
+            while True:
+                with suppress_external_tracing():
+                    try:
+                        step = next(stream)
+                    except StopIteration:
+                        return
+                yield step
+        finally:
+            with suppress_external_tracing():
+                stream.close()
 
     async def _acheck_start(self, value, config):
-        if value is not None and not isinstance(value, Command) and (await self.graph.aget_state(config)).created_at:
+        if value is not None and not isinstance(value, Command) and (await self._graph.aget_state(config)).created_at:
             raise ValueError("Thread already exists. Resume the saved case or use a new thread.")
 
     async def ainvoke(self, input, config=None, **kwargs):
         safe_cfg = strip_config_callbacks(config)
         with suppress_external_tracing():
             await self._acheck_start(input, safe_cfg)
-            return await self.graph.ainvoke(input, safe_cfg, **kwargs)
+            return await self._graph.ainvoke(input, safe_cfg, **kwargs)
 
     async def astream(self, input, config=None, **kwargs):
         safe_cfg = strip_config_callbacks(config)
         with suppress_external_tracing():
             await self._acheck_start(input, safe_cfg)
-            async for step in self.graph.astream(input, safe_cfg, **kwargs):
+            stream = self._graph.astream(input, safe_cfg, **kwargs)
+        try:
+            while True:
+                with suppress_external_tracing():
+                    try:
+                        step = await anext(stream)
+                    except StopAsyncIteration:
+                        return
                 yield step
+        finally:
+            with suppress_external_tracing():
+                await stream.aclose()
 
 
 def _assemble_valuation_graph(
@@ -204,7 +234,7 @@ def create_valuation_graph(
     )
 
 
-def create_synthetic_eval_graph(
+def _create_synthetic_eval_graph(
     provider: MarketDataProvider,
     checkpointer: Optional[BaseCheckpointSaver] = None,
     llm_client: Optional[LLMClient] = None,

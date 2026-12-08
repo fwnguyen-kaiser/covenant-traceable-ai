@@ -248,6 +248,10 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 assert page_a2.request.get(f"{base_url}/api/runs/{run_id}/client-report").status in (403, 409)
                 assert page_a2.locator("#btn-download-client-report").count() == 0
                 assert page_a2.inner_text("#export-title") == "Internal exports only"
+                fields = page_a2.locator("[data-disclosure]")
+                assert fields.count() >= 1
+                for field in fields.all():
+                    field.fill("The stated customer channel is uncertain. Confirm peer fit before relying on the range.")
                 page_a2.click("#report-actions button")
                 page_a2.wait_for_function(
                     "() => document.querySelector('#report-meta').textContent.includes('SUBMITTED')"
@@ -280,6 +284,24 @@ def test_p7_real_browser_e2e_chat_review_release_and_xlsx_download(tmp_path, bro
                 check_reflow(page_c)
                 page_c.get_by_role("link", name="Open report", exact=False).first.click()
                 page_c.wait_for_selector("#report-card")
+                def mismatched_preview(route):
+                    response = route.fetch()
+                    data = response.json()
+                    data["content_md"] += " altered in transit"
+                    route.fulfill(response=response, json=data)
+
+                page_c.route("**/client-preview", mismatched_preview)
+                page_c.reload(wait_until="networkidle")
+                retry = page_c.get_by_role("button", name="Reload preview")
+                retry.wait_for()
+                check_reflow(page_c)
+                assert page_c.get_by_role("button", name="Mark reviewed").is_disabled()
+                page_c.unroute("**/client-preview", mismatched_preview)
+                retry.click()
+                page_c.wait_for_function(
+                    "() => [...document.querySelectorAll('button')].some("
+                    "b => b.textContent === 'Mark reviewed' && !b.disabled)"
+                )
                 assert page_c.locator("#client-deliverable-box").is_visible()
                 assert page_c.locator("#btn-download-client-report").count() == 0
                 assert page_c.locator("#profile-version-form, #btn-start-run, #btn-archive-case").count() == 0

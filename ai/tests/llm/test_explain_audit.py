@@ -89,7 +89,11 @@ def test_single_model_env_override_vs_two_tier_default(monkeypatch):
 
 
 def test_hybrid_explain_renders_fact_placeholders_and_uses_2_tier_routing():
-    spy = _SpyInterceptor()
+    import pytest
+    from covenant_ai.llm.client import require_local_client
+
+    with pytest.raises(ValueError, match="local processing"):
+        require_local_client(FakeLLMClient(interceptors=[_SpyInterceptor()]))
     llm = FakeLLMClient(
         {
             "explain_narrative": {
@@ -109,7 +113,6 @@ def test_hybrid_explain_renders_fact_placeholders_and_uses_2_tier_routing():
             "semantic_audit": {"verdict": "pass", "issues": []},
         },
         config=LLMConfig(fast_model="test-fast-model", writer_model="test-writer-model"),
-        interceptors=[spy],
     )
     profile = CompanyProfile(
         company_name="MetricFlow Software",
@@ -125,8 +128,9 @@ def test_hybrid_explain_renders_fact_placeholders_and_uses_2_tier_routing():
 
     assert final["audit_verdict"] == AuditVerdict.PASS.value
     assert final["audit_fallback_used"] is False
-    assert ("explain_narrative", "test-writer-model") in spy.seen_before
-    assert ("semantic_audit", "test-fast-model") in spy.seen_before
+    calls = [(c["task_name"], c["model_name"]) for c in llm.calls]
+    assert ("explain_narrative", "test-writer-model") in calls
+    assert ("semantic_audit", "test-fast-model") in calls
     assert "### 0. Executive Commentary & Valuation Positioning" in final["explanation"]
     assert "$300.00 in FY2025" in final["explanation"]
     assert "12.00x" in final["explanation"]
